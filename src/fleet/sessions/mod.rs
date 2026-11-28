@@ -419,6 +419,9 @@ pub enum Control<'a> {
     Stop,
     Restart,
     Send { text: &'a str, enter: bool },
+    /// Typed for an agent or a script (`session_send`): it waits while a
+    /// person is typing in the session (see agent/src/daemon.rs, `send`).
+    SendUnlessTyping { text: &'a str, enter: bool },
     Read { lines: u32 },
 }
 
@@ -724,6 +727,7 @@ impl Engine {
             Control::Stop => json!({ "op": "stop", "name": name }),
             Control::Restart => json!({ "op": "restart", "name": name }),
             Control::Send { text, enter } => json!({ "op": "send", "name": name, "text": text, "enter": enter }),
+            Control::SendUnlessTyping { text, enter } => json!({ "op": "send", "name": name, "text": text, "enter": enter, "unless_typing": true }),
             Control::Read { lines } => json!({ "op": "read", "name": name, "lines": lines.clamp(&1, &50_000) }),
         };
         let reply = agent::ctl(&spec, &request).await?;

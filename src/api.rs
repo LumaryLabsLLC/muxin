@@ -3253,7 +3253,7 @@ pub async fn session_send(engine: &Arc<Engine>, req: SessionSendRequest) -> ApiR
     if s.status != "running" {
         return Err(ApiError::invalid(format!("{} has exited.", s.id)).with_hint("Restart it with session_restart (`muxin session restart`)."));
     }
-    engine.control_session(&s.id, Control::Send { text: &req.text, enter: req.enter }).await.map_err(session_error)?;
+    engine.control_session(&s.id, Control::SendUnlessTyping { text: &req.text, enter: req.enter }).await.map_err(session_error)?;
     Ok(SessionDoneOut { session_id: s.id, done: "sent".into() })
 }
 

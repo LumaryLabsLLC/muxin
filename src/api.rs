@@ -2541,6 +2541,56 @@ mod tests {
         Engine::new(Paths::resolve(Some(std::env::temp_dir().join("muxen-api-test")), None), true)
     }
 
+    #[test]
+    fn a_watch_is_for_the_session_named_else_the_one_the_caller_runs_in() {
+        // Named: that one, whatever the caller runs in.
+        assert_eq!(watch_target(Some(" forge/claude-7f3a "), Some("claude-1".into())).unwrap(), WatchTarget::Id("forge/claude-7f3a".into()));
+        // Not named: the caller's own session.
+        assert_eq!(watch_target(None, Some("claude-1".into())).unwrap(), WatchTarget::Here("claude-1".into()));
+        assert_eq!(watch_target(Some("  "), Some("claude-1".into())).unwrap(), WatchTarget::Here("claude-1".into()));
+        // Neither: it says what's missing.
+        let e = watch_target(None, None).unwrap_err();
+        assert_eq!(e.code, "invalid");
+        assert!(e.message.contains("session_id"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_watch_request_takes_a_session_a_number_and_off_and_nothing_else() {
+        let r: SessionWatchRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(r.session_id.is_none() && r.pr.is_none() && !r.off);
+        let r: SessionWatchRequest = serde_json::from_value(serde_json::json!({ "session_id": "forge/claude-7f3a", "pr": 12, "off": true })).unwrap();
+        assert_eq!((r.session_id.as_deref(), r.pr, r.off), (Some("forge/claude-7f3a"), Some(12), true));
+        assert!(serde_json::from_value::<SessionWatchRequest>(serde_json::json!({ "pr": "12" })).is_err());
+        assert!(serde_json::from_value::<SessionWatchRequest>(serde_json::json!({ "other": 1 })).is_err());
+    }
+
+    #[test]
+    fn a_box_watches_its_pull_request_only_when_asked() {
+        let r: BoxCreateRequest = serde_json::from_value(serde_json::json!({ "repo": "acme/api", "prompt": "Fix it" })).unwrap();
+        assert!(!r.watch_pr, "off unless asked");
+        let r: BoxCreateRequest = serde_json::from_value(serde_json::json!({ "repo": "acme/api", "prompt": "Fix it", "watch_pr": true })).unwrap();
+        assert!(r.watch_pr);
+        // The repository its pull request will be in: only when the request names one on GitHub.
+        assert_eq!(box_pull_repo("acme/api").as_deref(), Some("acme/api"));
+        assert_eq!(box_pull_repo(" https://github.com/acme/api.git ").as_deref(), Some("acme/api"));
+        assert_eq!(box_pull_repo("~/code/api"), None);
+        assert_eq!(box_pull_repo("/home/me/code/api"), None);
+        assert_eq!(box_pull_repo("./api"), None);
+    }
+
+    #[tokio::test]
+    async fn the_demo_says_what_it_would_watch_and_writes_nothing() {
+        let engine = demo();
+        engine.run_check(None).await;
+        let dir = engine.paths().dir.join("pr-watches.json");
+        let _ = std::fs::remove_file(&dir);
+        let on = session_watch_pr(&engine, SessionWatchRequest { session_id: Some("forge/claude-7f3a".into()), pr: None, off: false }).await.unwrap();
+        assert_eq!((on.session_id.as_str(), on.watching, on.number, on.status.as_str()), ("forge/claude-7f3a", true, Some(142), "Watching PR #142"));
+        let off = session_watch_pr(&engine, SessionWatchRequest { session_id: Some("forge/claude-7f3a".into()), pr: None, off: true }).await.unwrap();
+        assert_eq!((off.watching, off.status.as_str()), (false, "Not watching"));
+        assert!(!dir.exists(), "the demo keeps nothing on disk");
+    }
+
     /// Whatever was asked of a machine that's asleep, the answer says it's
     /// out of reach and how to wake it.
     #[test]
@@ -3052,6 +3102,13 @@ pub async fn sessions_list(engine: &Arc<Engine>, req: SessionListRequest) -> Api
             Err(e) => out.machines.push(SessionHostOut { machine_id: m.id.clone(), machine: m.name.clone(), agent: None, agents: Vec::new(), error: Some(e) }),
         }
     }
+    // Which ones have their pull request watched (the window knows that too; the other processes read it from disk).
+    if !engine.is_demo() {
+        let watching = sessions::watch::load(&engine.paths().dir).statuses(Utc::now().timestamp());
+        for s in out.sessions.iter_mut().filter(|s| s.watching_pr.is_none()) {
+            s.watching_pr = watching.get(&sessions::watch::key(s)).cloned();
+        }
+    }
     Ok(out)
 }
 
@@ -3307,6 +3364,109 @@ pub async fn session_stop(engine: &Arc<Engine>, req: SessionRequest) -> ApiResul
     Ok(SessionDoneOut { session_id: s.id, done: "stopped".into() })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionWatchRequest {
+    /// The session (or box) whose pull request to watch. Default: the session this runs in.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The pull request's number in the session's repository. Default: the session's own pull request.
+    #[serde(default)]
+    pub pr: Option<u64>,
+    /// Stop watching.
+    #[serde(default)]
+    pub off: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionWatchOut {
+    pub session_id: String,
+    pub watching: bool,
+    pub number: Option<u64>,
+    /// In words: "Watching PR #12", "Stopped watching: merged", ...
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// Comments from people who aren't the repository's own, not passed on.
+    pub from_others: u32,
+}
+
+/// Which session a watch is for: the one named, else the one this runs in.
+#[derive(Debug, PartialEq)]
+enum WatchTarget {
+    Id(String),
+    Here(String),
+}
+
+fn watch_target(named: Option<&str>, here: Option<String>) -> ApiResult<WatchTarget> {
+    match (named.map(str::trim).filter(|n| !n.is_empty()), here) {
+        (Some(id), _) => Ok(WatchTarget::Id(id.to_string())),
+        (None, Some(name)) => Ok(WatchTarget::Here(name)),
+        (None, None) => Err(ApiError::invalid("Say which session: session_id is missing, and this doesn't run in one of Muxin's sessions.").with_hint("List sessions with session_list (`muxin session ls`).")),
+    }
+}
+
+/// A session's (or box's) watch key, repository and pull request.
+async fn watch_subject(engine: &Arc<Engine>, target: WatchTarget) -> ApiResult<(String, Option<String>, Option<hub::BranchPull>)> {
+    let id = match target {
+        WatchTarget::Id(id) => id,
+        WatchTarget::Here(name) => find_parent(engine, &name, None)
+            .await
+            .map(|s| s.id)
+            .ok_or_else(|| ApiError::invalid(format!("This runs in Muxin's session {name}, but Muxin here can't find it on this computer.")).with_hint("Say which session (session_id), from session_list."))?,
+    };
+    if id.trim().rsplit('/').next().is_some_and(|n| n.starts_with("box-") && !n.contains("-sh-")) {
+        let b = resolve_box(engine, &id).await?;
+        look_at_stale_git(engine, std::iter::once(b.machine_id.as_str())).await;
+        let b = engine.find_box(&b.id).unwrap_or(b);
+        return Ok((b.id, b.git.as_ref().and_then(|g| g.repo.clone()), b.git.and_then(|g| g.pull)));
+    }
+    let s = terminal_session(engine, &id).await?;
+    // What its work changed is in the published snapshot, not in a session read from its machine.
+    look_at_stale_git(engine, std::iter::once(s.machine_id.as_str())).await;
+    let git = engine.current().sessions.iter().find(|x| x.id == s.id).and_then(|x| x.git.clone()).or(s.git.clone());
+    Ok((sessions::watch::key(&s), git.as_ref().and_then(|g| g.repo.clone()), git.and_then(|g| g.pull)))
+}
+
+/// Starts or stops watching a session's pull request: while the Muxin window
+/// is open, its agent is told when the checks fail, a review comes in, the
+/// pull request conflicts, or it is merged or closed.
+pub async fn session_watch_pr(engine: &Arc<Engine>, req: SessionWatchRequest) -> ApiResult<SessionWatchOut> {
+    let target = watch_target(req.session_id.as_deref(), session_here(engine))?;
+    let dir = engine.paths().dir.clone();
+    let out = |id: String, w: sessions::watch::WatchStatus| SessionWatchOut { session_id: id, watching: w.watching, number: w.number, status: w.status, stopped: w.stopped, from_others: w.from_others };
+    let (key, repo, pull) = match watch_subject(engine, target).await {
+        Ok(found) => found,
+        // One that's gone can still be switched off, by the name it was started with.
+        Err(e) if req.off => match req.session_id.as_deref().map(str::trim).filter(|id| sessions::watch::load(&dir).find(id).is_some()) {
+            Some(id) => (id.to_string(), None, None),
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    let internal = |e: String| ApiError::new("operation_failed", e);
+    // The demo reads and writes nothing on disk: it only says what would be.
+    if engine.is_demo() {
+        let number = req.pr.or(pull.as_ref().map(|p| p.number));
+        let status = match (req.off, number) {
+            (true, _) => sessions::watch::WatchStatus { status: "Not watching".into(), ..Default::default() },
+            (false, Some(n)) => sessions::watch::WatchStatus { number, watching: true, status: format!("Watching PR #{n}"), ..Default::default() },
+            (false, None) => sessions::watch::WatchStatus { watching: true, status: "Watching for a pull request".into(), ..Default::default() },
+        };
+        return Ok(out(key, status));
+    }
+    if req.off {
+        sessions::watch::stop(&dir, &key).map_err(internal)?;
+        return Ok(out(key, sessions::watch::WatchStatus { status: "Not watching".into(), ..Default::default() }));
+    }
+    let number = req.pr.or(pull.as_ref().map(|p| p.number));
+    if repo.is_none() {
+        return Err(ApiError::invalid(format!("{key}'s folder isn't a checkout on GitHub, so it has no pull request to watch.")).with_hint("Open a pull request from it first (session_action pull_request)."));
+    }
+    let status = sessions::watch::start(&dir, &key, repo, number).map_err(internal)?;
+    Ok(out(key, status))
+}
+
 pub async fn session_restart(engine: &Arc<Engine>, req: SessionRequest) -> ApiResult<SessionDoneOut> {
     let s = terminal_session(engine, &req.session_id).await?;
     engine.control_session(&s.id, Control::Restart).await.map_err(session_error)?;
@@ -3385,7 +3545,13 @@ pub async fn box_list(engine: &Arc<Engine>, req: BoxListRequest) -> ApiResult<Bo
         })
         .collect();
     let ids: Vec<&str> = machines.iter().map(|m| m.id.as_str()).collect();
-    let boxes = engine.boxes().into_iter().filter(|b| ids.contains(&b.machine_id.as_str())).collect();
+    let mut boxes: Vec<BoxInfo> = engine.boxes().into_iter().filter(|b| ids.contains(&b.machine_id.as_str())).collect();
+    if !engine.is_demo() {
+        let watching = sessions::watch::load(&engine.paths().dir).statuses(Utc::now().timestamp());
+        for b in boxes.iter_mut().filter(|b| b.watching_pr.is_none()) {
+            b.watching_pr = watching.get(&b.id).cloned();
+        }
+    }
     Ok(BoxesOut { boxes, errors })
 }
 
@@ -3427,6 +3593,9 @@ pub struct BoxCreateRequest {
     /// Pause after this many minutes without output from its agent (default 15; 0 never).
     #[serde(default)]
     pub idle_minutes: Option<u32>,
+    /// Watch its pull request: its agent is woken when the checks fail, a review comes in, it conflicts or it ends (see session_watch_pr).
+    #[serde(default)]
+    pub watch_pr: bool,
     #[serde(default = "yes")]
     pub wait: bool,
     #[serde(default)]
@@ -3445,6 +3614,13 @@ pub struct BoxCreatedOut {
     pub next: Option<String>,
 }
 
+/// The GitHub repository a box's pull request will be in, when its `repo` names one
+/// ("owner/name" or a GitHub URL, not a folder on a machine).
+fn box_pull_repo(repo: &str) -> Option<String> {
+    let repo = repo.trim();
+    if repo.starts_with(['/', '~', '.']) { None } else { hub::repo_name(repo) }
+}
+
 /// Makes a box and starts its agent on the task.
 pub async fn box_create(engine: &Arc<Engine>, req: BoxCreateRequest, surface: Surface, on_line: impl FnMut(&str)) -> ApiResult<BoxCreatedOut> {
     let s = freshen(engine).await;
@@ -3458,6 +3634,8 @@ pub async fn box_create(engine: &Arc<Engine>, req: BoxCreateRequest, surface: Su
     if unchecked {
         engine.run_check(machine.clone().map(|id| vec![id])).await;
     }
+    // What a watch of its pull request is told about the repository, when the request names one on GitHub.
+    let watched_repo = req.watch_pr.then(|| box_pull_repo(&req.repo)).flatten();
     let create = CreateBox {
         repo: req.repo,
         prompt: req.prompt,
@@ -3471,6 +3649,9 @@ pub async fn box_create(engine: &Arc<Engine>, req: BoxCreateRequest, surface: Su
         idle_minutes: req.idle_minutes,
     };
     let (op, id) = engine.box_create(create).map_err(box_error)?;
+    if req.watch_pr {
+        sessions::watch::start(&engine.paths().dir, &id, watched_repo, None).map_err(|e| ApiError::new("operation_failed", e))?;
+    }
     let done = finish_action(engine, op, req.wait, req.timeout_secs, 900, DEFAULT_TAIL, None, Vec::new(), surface, on_line).await?;
     let next = done.next.or_else(|| {
         done.finished.then(|| {

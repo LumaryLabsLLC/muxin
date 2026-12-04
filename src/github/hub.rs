@@ -284,6 +284,11 @@ struct RawPull {
     deletions: u32,
     #[serde(default)]
     changed_files: u32,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    merged_at: Option<String>,
 }
 
 /// A pull request in a list, as `branch_pull` finds it.
@@ -307,6 +312,34 @@ pub struct BranchPull {
     pub state: String,
     pub url: String,
     pub checks: Checks,
+}
+
+/// A review or a comment on a pull request's code, without its text: who said
+/// it, where, and how GitHub relates them to the repository (`association`:
+/// OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Said {
+    pub id: u64,
+    pub author: String,
+    pub association: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    /// A review's verdict ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", ...); empty for a comment.
+    pub state: String,
+}
+
+/// What a watch of a pull request reads each time (see fleet::sessions::watch).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PullRead {
+    /// "open", "draft", "merged" or "closed".
+    pub state: String,
+    /// None while GitHub is still working it out.
+    pub mergeable: Option<bool>,
+    /// The branch it comes from.
+    pub head: String,
+    pub checks: Checks,
+    pub comments: Vec<Said>,
+    pub reviews: Vec<Said>,
 }
 
 /// Check runs, counted: passed, failed (by name) and still going.
@@ -345,8 +378,25 @@ fn query_value(s: &str) -> String {
 
 #[derive(Deserialize)]
 struct RawReview {
+    #[serde(default)]
+    id: u64,
     user: Option<RawLogin>,
     state: String,
+    #[serde(default)]
+    author_association: String,
+}
+
+/// A comment on a pull request's code. Its text is left out on purpose: a
+/// watch only says who commented where.
+#[derive(Deserialize)]
+struct RawReviewComment {
+    id: u64,
+    user: Option<RawLogin>,
+    #[serde(default)]
+    author_association: String,
+    path: Option<String>,
+    line: Option<u32>,
+    original_line: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -578,6 +628,45 @@ impl Client {
             changed_files: p.changed_files,
             checks,
             reviews: latest,
+        })
+    }
+
+    /// A pull request as a watch needs it: its state, whether it merges, its
+    /// checks, and the reviews and comments on its code (those updated since
+    /// `since`, when given), never their text.
+    pub async fn pull_read(&self, settings: &GitHubSettings, full_name: &str, number: u64, since: Option<DateTime<Utc>>) -> Result<PullRead, String> {
+        self.configure(settings);
+        let p: RawPull = self.get(&format!("/repos/{full_name}/pulls/{number}")).await.map_err(|e| e.message)?;
+        let state = match (&p.merged_at, p.state.as_str(), p.draft) {
+            (Some(_), _, _) => "merged",
+            (None, "closed", _) => "closed",
+            (None, _, true) => "draft",
+            _ => "open",
+        };
+        let since = since.map(|t| format!("&since={}", t.format("%Y-%m-%dT%H:%M:%SZ"))).unwrap_or_default();
+        let checks_path = format!("/repos/{full_name}/commits/{}/check-runs?per_page=100", p.head.sha);
+        let reviews_path = format!("/repos/{full_name}/pulls/{number}/reviews?per_page=100");
+        let comments_path = format!("/repos/{full_name}/pulls/{number}/comments?per_page=100{since}");
+        let (runs, reviews, comments) = futures::join!(self.get::<RawCheckRuns>(&checks_path), self.get_all::<Vec<RawReview>>(&reviews_path, 3), self.get_all::<Vec<RawReviewComment>>(&comments_path, 3));
+        // Without its checks or its comments it would read as "nothing new": better to say it failed.
+        let runs = runs.map_err(|e| e.message)?;
+        let reviews = reviews.map_err(|e| e.message)?;
+        let comments = comments.map_err(|e| e.message)?;
+        Ok(PullRead {
+            state: state.into(),
+            mergeable: p.mergeable,
+            head: p.head.name,
+            checks: checks_of(runs.check_runs),
+            reviews: reviews
+                .into_iter()
+                .flatten()
+                .map(|r| Said { id: r.id, author: r.user.map(|u| u.login).unwrap_or_default(), association: r.author_association, path: None, line: None, state: r.state })
+                .collect(),
+            comments: comments
+                .into_iter()
+                .flatten()
+                .map(|c| Said { id: c.id, author: c.user.map(|u| u.login).unwrap_or_default(), association: c.author_association, path: c.path, line: c.line.or(c.original_line), state: String::new() })
+                .collect(),
         })
     }
 

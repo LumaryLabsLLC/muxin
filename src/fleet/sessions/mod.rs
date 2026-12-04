@@ -160,6 +160,16 @@ pub struct SessionInfo {
     /// That app's own id for the session ("local_…").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_session: Option<String>,
+    /// What it asks while `state` is "needs_you": "permission", "question" or
+    /// "sign_in".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_kind: Option<String>,
+    /// What it asks, in one clean line, while `state` is "needs_you".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_msg: Option<String>,
+    /// How far along it is (0-100), while `state` is "working".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_progress: Option<u8>,
 }
 
 impl SessionInfo {
@@ -199,6 +209,28 @@ impl Mark {
 }
 
 impl SessionInfo {
+    /// What it asks, while it needs you: its own words, else by kind.
+    pub fn asks_text(&self) -> Option<String> {
+        if self.state != "needs_you" {
+            return None;
+        }
+        if let Some(m) = &self.state_msg {
+            return Some(m.clone());
+        }
+        Some(match self.state_kind.as_deref()? {
+            "permission" => "Asks for permission",
+            "question" => "Asks a question",
+            "sign_in" => "Needs you to sign in",
+            _ => return None,
+        }.to_string())
+    }
+
+    /// How far along it is, while it works: "40%".
+    pub fn progress_text(&self) -> Option<String> {
+        let p = self.state_progress?;
+        (self.state == "working").then(|| format!("{p}%"))
+    }
+
     /// How it came back after a restart, in a few words; none when it didn't.
     pub fn restored_text(&self) -> Option<&'static str> {
         Some(match self.restored.as_deref()? {
@@ -815,6 +847,9 @@ impl Engine {
             keep: false,
             app: None,
             app_session: None,
+            state_kind: None,
+            state_msg: None,
+            state_progress: None,
             name,
         };
         self.add_direct(DirectSession { info: info.clone(), run, windows });
@@ -1015,6 +1050,9 @@ pub(crate) fn parse_discovery(spec: &MachineSpec, reply: &Value) -> MachineSessi
             Some(st) => (st.to_string(), s["state_source"].as_str().filter(|x| !x.is_empty()).unwrap_or("hook").to_string()),
             None => (if printing { "working" } else { "idle" }.to_string(), "output".to_string()),
         };
+        let clean = |k: &str| s[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+        let needs_you = state == "needs_you";
+        let state_progress = if state == "working" { s["state_progress"].as_u64().map(|p| p.min(100) as u8) } else { None };
         found.sessions.push(SessionInfo {
             id: format!("{}/{name}", spec.id),
             machine_id: spec.id.clone(),
@@ -1044,6 +1082,9 @@ pub(crate) fn parse_discovery(spec: &MachineSpec, reply: &Value) -> MachineSessi
             keep: s["keep"].as_bool().unwrap_or(false),
             app: s["app"].as_str().filter(|a| !a.is_empty()).map(str::to_string),
             app_session: s["app_session"].as_str().filter(|a| !a.is_empty()).map(str::to_string),
+            state_kind: if needs_you { clean("state_kind") } else { None },
+            state_msg: if needs_you { clean("state_msg") } else { None },
+            state_progress,
             name,
         });
     }
@@ -1215,6 +1256,41 @@ mod tests {
         let shell = found.sessions.iter().find(|s| s.name == "shell-cd34").unwrap();
         assert!(shell.restored.is_none() && shell.restored_text().is_none());
         assert!(serde_json::to_value(shell).unwrap().get("restored").is_none());
+    }
+
+    #[test]
+    fn what_an_agent_asks_is_read_while_it_asks() {
+        let with = |state: &str, f: &dyn Fn(&mut Value)| {
+            let mut r = reply(1000, 900, json!([]));
+            r["sessions"][0]["state"] = json!(state);
+            f(&mut r["sessions"][0]);
+            parse_discovery(&spec("beelink"), &r).sessions.remove(1)
+        };
+        let both = with("needs_you", &|s| {
+            s["state_kind"] = json!("permission");
+            s["state_msg"] = json!("Wants to use Bash");
+        });
+        assert_eq!((both.state_kind.as_deref(), both.asks_text().as_deref()), (Some("permission"), Some("Wants to use Bash")));
+        let kind = with("needs_you", &|s| s["state_kind"] = json!("question"));
+        assert_eq!(kind.asks_text().as_deref(), Some("Asks a question"));
+        let empty = with("needs_you", &|s| s["state_msg"] = json!(""));
+        assert!(empty.state_msg.is_none() && empty.asks_text().is_none());
+        // Progress counts while it works, up to 100; a question doesn't.
+        let working = with("working", &|s| {
+            s["state_progress"] = json!(140);
+            s["state_kind"] = json!("question");
+            s["state_msg"] = json!("Which one?");
+        });
+        assert_eq!((working.state_progress, working.progress_text().as_deref()), (Some(100), Some("100%")));
+        assert!(working.state_kind.is_none() && working.state_msg.is_none() && working.asks_text().is_none());
+        let idle = with("idle", &|s| {
+            s["state_progress"] = json!(10);
+            s["state_kind"] = json!("question");
+        });
+        assert!(idle.state_kind.is_none() && idle.state_progress.is_none() && idle.asks_text().is_none() && idle.progress_text().is_none());
+        let json = serde_json::to_value(&idle).unwrap();
+        assert!(json.get("stateMsg").is_none() && json.get("stateKind").is_none() && json.get("stateProgress").is_none());
+        assert_eq!(serde_json::to_value(&both).unwrap()["stateMsg"], "Wants to use Bash");
     }
 
     #[test]

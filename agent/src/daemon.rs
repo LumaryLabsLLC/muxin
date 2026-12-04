@@ -1460,7 +1460,8 @@ mod tests {
         restore(&c, true, |_, _| None);
         let s = c.find("shell-t1").unwrap();
         assert!(shows(&s, "[After a restart: a new shell."));
-        assert!(screen::text(&s.inner.lock().unwrap().term, 50).split_whitespace().collect::<Vec<_>>().join(" ").contains("stopped within seconds"));
+        // The note is longer than a row, so a row can end in the middle of a word: compare without spaces.
+        assert!(screen::text(&s.inner.lock().unwrap().term, 50).split_whitespace().collect::<String>().contains("stoppedwithinseconds"));
         let held = session_json(&s)["held"].clone();
         assert_eq!(held["command"], format!("tail -f {}", log.display()));
         // Run again by hand: typed into the shell, and no longer held.

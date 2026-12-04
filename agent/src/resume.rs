@@ -151,6 +151,11 @@ pub fn words(line: &str) -> Option<Vec<String>> {
                 open = true;
                 loop {
                     match chars.next()? {
+                        // PowerShell writes a quote inside single quotes by doubling it (as `quote` does there).
+                        '\'' if cfg!(windows) && chars.clone().next() == Some('\'') => {
+                            chars.next();
+                            cur.push('\'');
+                        }
                         '\'' => break,
                         c => cur.push(c),
                     }
@@ -587,9 +592,17 @@ mod tests {
 
     #[test]
     fn a_command_line_is_split_as_a_shell_does_and_refused_when_it_isnt_plain_words() {
-        assert_eq!(w(r#"claude --model opus 'fix the "login" bug' "it's \"x\"" a\ b"#), ["claude", "--model", "opus", "fix the \"login\" bug", "it's \"x\"", "a b"]);
+        assert_eq!(w(r##"claude --model opus 'fix the "login" bug' "it's \"x\"""##), ["claude", "--model", "opus", "fix the \"login\" bug", "it's \"x\""]);
+        // A backslash escapes the next character in a Unix shell; in PowerShell and cmd it is only text (a path).
+        #[cfg(not(windows))]
+        {
+            assert_eq!(w(r"claude a\ b"), ["claude", "a b"]);
+            assert_eq!(words("claude a\\"), None);
+        }
+        #[cfg(windows)]
+        assert_eq!(w(r"claude a\ b"), ["claude", "a\\", "b"]);
         assert_eq!(w("claude ''"), ["claude", ""]);
-        for line in ["claude; rm x", "claude | tee", "claude && x", "claude > f", "claude < f", "claude `x`", "claude $(x)", "claude $HOME", "claude \"$HOME\"", "claude\nls", "FOO=1 claude", "claude 'open", "claude a\\"] {
+        for line in ["claude; rm x", "claude | tee", "claude && x", "claude > f", "claude < f", "claude `x`", "claude $(x)", "claude $HOME", "claude \"$HOME\"", "claude\nls", "FOO=1 claude", "claude 'open"] {
             assert_eq!(words(line), None, "{line}");
         }
         // Operators and dollars inside single quotes are only text; `=` in a flag isn't an assignment.
@@ -601,7 +614,8 @@ mod tests {
         assert_eq!(quote("opus-4.1/x:y=z,a@b+c"), "opus-4.1/x:y=z,a@b+c");
         assert_eq!(quote(""), "''");
         assert_eq!(quote("a b"), "'a b'");
-        assert_eq!(quote("it's"), "'it'\\''s'");
+        // A single quote inside single quotes: closed, escaped and opened again in sh; doubled in PowerShell.
+        assert_eq!(quote("it's"), if cfg!(windows) { "'it''s'" } else { "'it'\\''s'" });
         for word in ["a b", "it's $HOME `x`; y", "", "\"q\""] {
             assert_eq!(w(&quote(word)), [word]);
         }
@@ -765,8 +779,16 @@ mod tests {
         let dir = std::env::temp_dir().canonicalize().unwrap();
         let mut child = std::process::Command::new("sleep").arg("30").current_dir(&dir).spawn().unwrap();
         let pid = child.id() as i32;
-        let (argv, cwd) = (argv_of(pid), cwd_of(pid));
-        let seen = observe(pid, 7);
+        // Linux shows no arguments for a moment between the program starting and its image being set up.
+        let mut argv = argv_of(pid);
+        for _ in 0..100 {
+            if argv.as_ref().is_some_and(|a| !a.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            argv = argv_of(pid);
+        }
+        let (cwd, seen) = (cwd_of(pid), observe(pid, 7));
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(argv, Some(vec!["sleep".to_string(), "30".to_string()]));

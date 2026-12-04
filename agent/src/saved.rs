@@ -18,6 +18,7 @@
 //! and readers ignore the ones they don't know. `v` says which build's set it
 //! is (1: the first).
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -62,7 +63,12 @@ impl Store {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(file);
         let tmp = dir.join(format!(".{file}.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
+        // Private to the user: a session's command and screen are the user's own.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&tmp)?.write_all(bytes)?;
         std::fs::rename(&tmp, &path)
     }
 
@@ -142,6 +148,12 @@ mod tests {
         assert_eq!(store.names(), vec!["claude-3f9a".to_string()]);
         let files: Vec<String> = std::fs::read_dir(store.root.join("claude-3f9a")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(files.iter().all(|f| !f.starts_with('.')), "{files:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.root.join("claude-3f9a/session.json")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "only its owner reads what's saved");
+        }
         store.remove("claude-3f9a");
         assert!(store.all().is_empty());
         assert!(store.screen("claude-3f9a").is_empty());

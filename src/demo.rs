@@ -808,6 +808,7 @@ impl World {
             // Pebble restarted for an update; Claude continued its conversation there.
             restored: (name == "claude-5d2e").then(|| "resumed".to_string()),
             restored_at: (name == "claude-5d2e").then(|| now - chrono::Duration::minutes(25)),
+            held: None,
             // Claude on the Forge asked Codex to run the tests beside it.
             parent: (name == "codex-4c1e").then(|| format!("{machine_id}/claude-7f3a")),
             keep: false,
@@ -1007,6 +1008,7 @@ impl World {
             box_id: None,
             restored: None,
             restored_at: None,
+            held: None,
             parent: None,
             keep: false,
             app: None,

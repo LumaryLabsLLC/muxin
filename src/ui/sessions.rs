@@ -587,6 +587,20 @@ impl Root {
         self.track(task);
     }
 
+    /// Runs once the command a restart held (it wasn't started again by
+    /// itself), typed at the shell's prompt.
+    pub(super) fn rerun_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let sid = id.to_string();
+        let job = engine.runtime().clone().spawn(async move { engine.control_session(&sid, Control::Rerun).await });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = job.await.unwrap_or_else(|e| Err(e.to_string())) {
+                let _ = this.update(cx, |this, cx| this.notify_user(e, true, cx));
+            }
+        });
+        self.track(task);
+    }
+
     pub(super) fn confirm_end_session(&mut self, s: &SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
         // A box's agent: ending it pauses the box, which Resume undoes (a
         // shell in the box just ends).
@@ -773,6 +787,30 @@ impl Root {
                             .text_color(theme.text_muted)
                             .child(kit::icon("rotate-ccw", 12., theme.text_muted))
                             .child(format!("{text}{at}"))
+                    }))
+                    // What ran in its shell before the restart and wasn't started again by itself: why, and once by hand.
+                    .children(info.held.clone().map(|held| {
+                        let sid = info.id.clone();
+                        let why = if held.why.is_empty() { String::new() } else { format!(": {}", held.why) };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(format!("Not started again{why}"))
+                                    .child(div().font_family(mono_font()).text_size(px(11.5)).child(held.command.clone())),
+                            )
+                            .child(
+                                Button::new("session-rerun", "Run again")
+                                    .icon("play")
+                                    .tooltip(format!("Types {} at its shell's prompt, once", held.command))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.rerun_session(&sid, window, cx))),
+                            )
                     }))
                     // A helper: who started it. Helpers it started: each, to go to.
                     .children(self.helpers_line(&theme, &info, cx)),

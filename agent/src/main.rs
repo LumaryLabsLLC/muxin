@@ -46,6 +46,7 @@ mod proto;
 mod push;
 mod quiet;
 mod repos;
+mod resume;
 mod saved;
 mod schedules;
 mod screen;

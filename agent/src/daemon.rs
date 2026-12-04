@@ -25,6 +25,7 @@ use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 
+use crate::resume::{self, Keep};
 use crate::saved::Store;
 use crate::sys::{self, Stream};
 use crate::{detect, now, proto, screen};
@@ -48,6 +49,9 @@ const SAVED_HISTORY: usize = 2000;
 /// machine shutting down, a moment before this server is: what's saved of
 /// it changes only after this long, so it comes back as it was.
 const GRACE: i64 = 3;
+/// What was started again after a restart and stopped before this many
+/// seconds isn't started again the next time: it may be what stops the server.
+const CRASH_GUARD: i64 = 30;
 
 /// A color query's answer, once its color is known (see `answers`).
 type ColorReply = Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>;
@@ -103,6 +107,8 @@ struct Session {
     run: String,
     /// Its agent's command without a task, for coming back without its conversation.
     fresh: String,
+    /// The flags its agent was started with that come back with it (resume.rs).
+    keep: Keep,
     created: i64,
     /// Saved to disk as it goes. A box's sessions aren't: a box pauses when
     /// its machine restarts, and its agent continues when it's resumed.
@@ -148,6 +154,12 @@ struct Inner {
     meta_unsaved: bool,
     /// When its program exited.
     exited_at: i64,
+    /// What runs in front of a shell session's shell, as last seen (resume.rs).
+    foreground: Option<resume::Foreground>,
+    /// What ran in it that isn't started again by itself, and why, for the person to run again (`rerun`).
+    held: Option<resume::Held>,
+    /// When something was started again after a restart, until it has run `CRASH_GUARD` seconds.
+    restarted: Option<i64>,
 }
 
 /// An attached terminal.
@@ -161,6 +173,24 @@ struct Client {
 }
 
 impl Inner {
+    /// Notes what runs in front of the shell (not the shell itself): true when that changed.
+    #[cfg(unix)]
+    fn watch_foreground(&mut self, now: i64) -> bool {
+        let front = if self.exit.is_some() { None } else { self.master.as_ref().and_then(|m| m.process_group_leader()) };
+        let shell = self.child.as_ref().and_then(|c| c.process_id()).map(|p| p as i32);
+        let front = front.filter(|p| *p > 0 && Some(*p) != shell);
+        if front == self.foreground.as_ref().map(|f| f.pid) {
+            return false;
+        }
+        self.foreground = front.map(|p| resume::observe(p, now));
+        // Something else the person ran is in front now: what was held is no
+        // longer the last thing. (Not what the shell's own setup runs as it starts.)
+        if self.foreground.is_some() && self.last_input > self.restored.map_or(0, |r| r.1) {
+            self.held = None;
+        }
+        true
+    }
+
     fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = (cols.clamp(10, 1000), rows.clamp(4, 500));
         if (cols, rows) == (self.cols, self.rows) {
@@ -314,6 +344,7 @@ fn handle(state: &Arc<State>, mut stream: Stream) {
         "stop" => stop(state, &req),
         "restart" => restart(state, &req),
         "send" => send(state, &req),
+        "rerun" => rerun(state, &req),
         "read" => read(state, &req),
         other => Err(format!("unknown request \"{other}\"")),
     };
@@ -346,6 +377,7 @@ fn session_json(s: &Session) -> Value {
         "clients": i.clients.len(),
         "restored": i.restored.map(|r| r.0),
         "restored_at": i.restored.map(|r| r.1),
+        "held": resume::held_json(&i.held),
     })
 }
 
@@ -359,6 +391,11 @@ fn meta_json(s: &Session, i: &Inner) -> Value {
         "cwd": s.cwd.display().to_string(),
         "run": s.run,
         "fresh": s.fresh,
+        "keep": s.keep.flags,
+        "refused": s.keep.refused,
+        "foreground": i.foreground.as_ref().map(|f| f.to_json()),
+        "held": resume::held_json(&i.held),
+        "restarted": i.restarted,
         "created": s.created,
         "cols": i.cols,
         "rows": i.rows,
@@ -392,7 +429,8 @@ fn start(state: &Arc<State>, req: &Value) -> Result<Value, String> {
     let (agent, run) = (str_of(req, "agent").to_string(), str_of(req, "run").to_string());
     // Apps before this didn't say; for their agents, the command's first word is it.
     let fresh = req["fresh"].as_str().map(str::to_string).unwrap_or_else(|| fresh_line(&agent, &run));
-    let session = new_session(state, name, agent, str_of(req, "title").to_string(), cwd, run, fresh, now(), cols, rows);
+    let keep = resume::keep(&agent, &run);
+    let session = new_session(state, name, agent, str_of(req, "title").to_string(), cwd, run, fresh, keep, now(), cols, rows);
     launch(state, &session).map_err(|e| format!("couldn't start it: {e}"))?;
     state.sessions.lock().unwrap().push(session.clone());
     // Saved at once: a server that stops a moment later brings it back.
@@ -406,7 +444,7 @@ fn start(state: &Arc<State>, req: &Value) -> Result<Value, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn new_session(state: &State, name: String, agent: String, title: String, cwd: PathBuf, run: String, fresh: String, created: i64, cols: u16, rows: u16) -> Arc<Session> {
+fn new_session(state: &State, name: String, agent: String, title: String, cwd: PathBuf, run: String, fresh: String, keep: Keep, created: i64, cols: u16, rows: u16) -> Arc<Session> {
     let listener = Listener::default();
     let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
     Arc::new(Session {
@@ -416,6 +454,7 @@ fn new_session(state: &State, name: String, agent: String, title: String, cwd: P
         title,
         cwd,
         fresh,
+        keep,
         created,
         inner: Mutex::new(Inner {
             term: Term::new(config, &Dims { cols: cols as usize, rows: rows as usize }, listener.clone()),
@@ -440,6 +479,9 @@ fn new_session(state: &State, name: String, agent: String, title: String, cwd: P
             screen_saved: 0,
             meta_unsaved: true,
             exited_at: 0,
+            foreground: None,
+            held: None,
+            restarted: None,
         }),
         run,
     })
@@ -714,7 +756,7 @@ fn restart(state: &Arc<State>, req: &Value) -> Result<Value, String> {
     let name = str_of(req, "name");
     let s = state.find(name).ok_or_else(|| format!("no session called {name}"))?;
     // Its agent continues its conversation rather than starting the task again.
-    let (command, how) = next_run(&s.agent, &s.run, conversation_of(name, &s.agent).as_deref(), resume_on());
+    let (command, how) = next_run(&s.agent, &s.run, conversation_of(name, &s.agent).as_deref(), resume_on(), &s.keep);
     {
         let mut i = s.inner.lock().unwrap();
         i.generation += 1;
@@ -727,6 +769,8 @@ fn restart(state: &Arc<State>, req: &Value) -> Result<Value, String> {
         i.escapes = Default::default();
         i.command = command;
         i.restored = None;
+        i.held = None;
+        i.restarted = None;
         i.meta_unsaved = true;
     }
     new_run(name, how == "resumed");
@@ -771,29 +815,16 @@ fn conversation_of(name: &str, agent: &str) -> Option<String> {
 /// What a session runs when it comes back after a restart, or is restarted,
 /// and which that is: its agent continuing its conversation ("resumed") when
 /// that's known and `resume` allows it; else `run` ("fresh", or "shell"),
-/// which after a restart is the agent on its own or a new shell.
-fn next_run(agent: &str, run: &str, conversation: Option<&str>, resume: bool) -> (String, &'static str) {
+/// which after a restart is the agent on its own or a new shell. `keep` is
+/// the flags its agent was started with: they come back with a conversation,
+/// and a run that was meant to end isn't continued.
+fn next_run(agent: &str, run: &str, conversation: Option<&str>, resume: bool, keep: &Keep) -> (String, &'static str) {
     if agent == "shell" || agent.is_empty() {
         return (run.to_string(), "shell");
     }
-    match conversation.filter(|_| resume).and_then(|c| resume_line(agent, c)) {
+    match conversation.filter(|_| resume && keep.refused.is_none()).and_then(|c| resume::resume_line(agent, c, &keep.flags)) {
         Some(line) => (line, "resumed"),
         None => (run.to_string(), "fresh"),
-    }
-}
-
-/// The command that continues an agent CLI's conversation, for the ones
-/// whose hooks say which it is (hooks.rs): Claude Code, Codex, Copilot CLI,
-/// Qwen Code and Kimi Code.
-fn resume_line(agent: &str, conversation: &str) -> Option<String> {
-    let id_like = !conversation.is_empty() && conversation.len() <= 100 && conversation.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    match agent {
-        "claude" if id_like => Some(format!("claude --resume {conversation}")),
-        "codex" if id_like => Some(format!("codex resume {conversation}")),
-        "copilot" if id_like => Some(format!("copilot --resume={conversation}")),
-        "qwen" if id_like => Some(format!("qwen --resume {conversation}")),
-        "kimi" if id_like => Some(format!("kimi --session {conversation}")),
-        _ => None,
     }
 }
 
@@ -821,6 +852,17 @@ fn save(state: &State, now: i64) {
                 continue;
             }
             i.end_sync(false);
+            // What a shell has in front of it, when that changed.
+            #[cfg(unix)]
+            if s.agent == "shell" || s.agent.is_empty() {
+                let changed = i.watch_foreground(now);
+                i.meta_unsaved |= changed;
+            }
+            // What was started again has run long enough to be again.
+            if i.restarted.is_some_and(|t| now - t >= CRASH_GUARD) && i.exit.is_none() {
+                i.restarted = None;
+                i.meta_unsaved = true;
+            }
             let meta = std::mem::take(&mut i.meta_unsaved).then(|| meta_json(s, &i));
             let screen = (i.unsaved && now - i.screen_saved >= SCREEN_EVERY).then(|| {
                 i.unsaved = false;
@@ -855,6 +897,26 @@ fn save(state: &State, now: i64) {
     }
 }
 
+/// What an agent's session runs after a restart: its command on its own with
+/// the flags that come back (the run it keeps), what it runs now, how, the
+/// note for its screen, and whether that is more than it would have run
+/// anyway (what the crash guard watches). Within seconds of the last restart
+/// it comes back bare, and a run that was meant to end isn't continued.
+fn agent_comeback(agent: &str, fresh: &str, keep: &Keep, guarded: bool, conversation: Option<&str>, resume: bool) -> (String, String, &'static str, String, bool) {
+    let used = if guarded { Keep::default() } else { keep.clone() };
+    let run = resume::with_flags(agent, fresh, &used.flags);
+    let (command, how) = next_run(agent, &run, conversation.filter(|_| !guarded), resume, &used);
+    let shown = |what: &str| if command.is_empty() { format!("[After a restart: {what}]") } else { format!("[After a restart: {what}: {command}]") };
+    let why = if guarded { Some("it stopped within seconds of being started again last time".to_string()) } else { used.refused.clone() };
+    let note = match (how, why) {
+        ("resumed", _) => shown("continuing the conversation"),
+        (_, Some(why)) => shown(&format!("a new conversation, because {why}")),
+        _ => shown("a new conversation"),
+    };
+    let again = how == "resumed" || (!used.flags.is_empty() && !command.is_empty());
+    (run, command, how, note, again)
+}
+
 /// Brings back the sessions a session server here saved before it stopped
 /// (this build or another's): the list, titles, folders and screens, with
 /// their programs started again. An agent whose conversation is known
@@ -875,24 +937,36 @@ fn restore(state: &Arc<State>, resume: bool, conversation: impl Fn(&str, &str) -
         }
         let agent = str_of(&meta, "agent").to_string();
         let fresh = meta["fresh"].as_str().map(str::to_string).unwrap_or_else(|| fresh_line(&agent, str_of(&meta, "run")));
-        let run = if agent == "shell" || agent.is_empty() { String::new() } else { fresh.clone() };
+        let is_shell = agent == "shell" || agent.is_empty();
+        // The flags it was started with: as saved, or (older saves) from the command it still has.
+        let keep = match meta["keep"].as_array() {
+            Some(flags) => Keep { flags: flags.iter().filter_map(|f| f.as_str().map(String::from)).collect(), refused: meta["refused"].as_str().map(String::from) },
+            None => resume::keep(&agent, str_of(&meta, "run")),
+        };
+        // What was started again last time and stopped within seconds isn't started again.
+        let guarded = meta["restarted"].as_i64().is_some();
+        let exited = meta["exit"].as_i64().map(|c| c as i32);
+        let mut held = resume::held_from(&meta["held"]);
+        let (mut run, mut command, mut how, mut note, mut again) = (String::new(), String::new(), "shell", String::new(), false);
+        if is_shell {
+            if exited.is_none() {
+                let fg = resume::Foreground::from_json(&meta["foreground"]);
+                let c = resume::shell_comeback(fg.as_ref(), held.take(), guarded, resume, &|dir| sys::expand_home(dir).is_dir(), &|agent| conversation(&name, agent));
+                (command, how, note, held, again) = (c.command.clone(), c.how, c.note, c.held, !c.command.is_empty());
+            }
+        } else {
+            (run, command, how, note, again) = agent_comeback(&agent, &fresh, &keep, guarded, conversation(&name, &agent).as_deref(), resume);
+        }
+        if exited.is_some() {
+            (command, how, note, again) = (String::new(), "exited", String::new(), false);
+        }
         let cwd = sys::expand_home(str_of(&meta, "cwd"));
         let size = |key: &str, default: u64, max: u64| meta[key].as_u64().unwrap_or(default).clamp(4, max) as u16;
         let created = meta["created"].as_i64().unwrap_or_else(now);
-        let session = new_session(state, name.clone(), agent.clone(), str_of(&meta, "title").to_string(), cwd.clone(), run.clone(), fresh, created, size("cols", 120, 1000).max(10), size("rows", 40, 500));
-        let exited = meta["exit"].as_i64().map(|c| c as i32);
-        let (command, how) = match exited {
-            Some(_) => (String::new(), "exited"),
-            None => next_run(&agent, &run, conversation(&name, &agent).as_deref(), resume),
-        };
-        let mut note = match how {
-            "resumed" => "[After a restart: continuing the conversation]".to_string(),
-            "fresh" => "[After a restart: a new conversation]".to_string(),
-            "shell" => "[After a restart: a new shell]".to_string(),
-            _ => String::new(),
-        };
+        let session = new_session(state, name.clone(), agent.clone(), str_of(&meta, "title").to_string(), cwd.clone(), run, fresh, keep, created, size("cols", 120, 1000).max(10), size("rows", 40, 500));
         if exited.is_none() && !cwd.is_dir() {
             note = format!("[After a restart: {} isn't there any more]", cwd.display());
+            again = false;
         }
         {
             let mut i = session.inner.lock().unwrap();
@@ -906,6 +980,8 @@ fn restore(state: &Arc<State>, resume: bool, conversation: impl Fn(&str, &str) -
             Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut i.term, &screen);
             i.command = command;
             i.restored = Some((how, now()));
+            i.held = held;
+            i.restarted = again.then(now);
             i.unsaved = true;
             if let Some(code) = exited {
                 i.exit = Some(code);
@@ -945,6 +1021,32 @@ fn send(state: &State, req: &Value) -> Result<Value, String> {
         s.input(b"\r")?;
     }
     Ok(json!({}))
+}
+
+/// Types what a shell session held (what ran in it before a restart and
+/// isn't started again by itself) into the shell, and Enter. It's the
+/// person's to say.
+fn rerun(state: &State, req: &Value) -> Result<Value, String> {
+    let name = str_of(req, "name");
+    let s = state.find(name).ok_or_else(|| format!("no session called {name}"))?;
+    let command = {
+        let mut i = s.inner.lock().unwrap();
+        // Typed only into a shell at its prompt, never into what runs in front of it now.
+        #[cfg(unix)]
+        i.watch_foreground(now());
+        if i.foreground.is_some() {
+            return Err(format!("{name} is running something else now"));
+        }
+        i.held.as_ref().map(|h| h.0.clone())
+    }
+    .ok_or_else(|| format!("{name} has nothing to run again"))?;
+    s.input(format!("{command}\r").as_bytes())?;
+    {
+        let mut i = s.inner.lock().unwrap();
+        i.held = None;
+        i.meta_unsaved = true;
+    }
+    Ok(json!({ "session": session_json(&s) }))
 }
 
 fn read(state: &State, req: &Value) -> Result<Value, String> {
@@ -1188,19 +1290,20 @@ mod tests {
 
     #[test]
     fn agents_continue_their_conversation_when_allowed_and_never_get_their_task_again() {
-        assert_eq!(next_run("claude", "claude", Some("0b5e-41"), true), ("claude --resume 0b5e-41".to_string(), "resumed"));
-        assert_eq!(next_run("codex", "codex", Some("019a_ff"), true), ("codex resume 019a_ff".to_string(), "resumed"));
+        let none = Keep::default();
+        assert_eq!(next_run("claude", "claude", Some("0b5e-41"), true, &none), ("claude --resume 0b5e-41".to_string(), "resumed"));
+        assert_eq!(next_run("codex", "codex", Some("019a_ff"), true, &none), ("codex resume 019a_ff".to_string(), "resumed"));
         // Off, unknown, not an id, an agent that can't say: its own command.
-        assert_eq!(next_run("claude", "claude", Some("0b5e-41"), false), ("claude".to_string(), "fresh"));
-        assert_eq!(next_run("claude", "claude", None, true), ("claude".to_string(), "fresh"));
-        assert_eq!(next_run("codex", "codex", Some("x; rm -rf ~"), true), ("codex".to_string(), "fresh"));
-        assert_eq!(next_run("opencode", "opencode", Some("abc"), true), ("opencode".to_string(), "fresh"));
+        assert_eq!(next_run("claude", "claude", Some("0b5e-41"), false, &none), ("claude".to_string(), "fresh"));
+        assert_eq!(next_run("claude", "claude", None, true, &none), ("claude".to_string(), "fresh"));
+        assert_eq!(next_run("codex", "codex", Some("x; rm -rf ~"), true, &none), ("codex".to_string(), "fresh"));
+        assert_eq!(next_run("opencode", "opencode", Some("abc"), true, &none), ("opencode".to_string(), "fresh"));
         // Ids as their hooks said them (tried with Copilot CLI 1.0, Qwen Code 0.26, Kimi Code 2.5).
-        assert_eq!(next_run("copilot", "copilot", Some("320d40dc-1c11-4d16-bc64-b3a02c2fee33"), true).0, "copilot --resume=320d40dc-1c11-4d16-bc64-b3a02c2fee33");
-        assert_eq!(next_run("qwen", "qwen", Some("3139440b-bae7"), true).0, "qwen --resume 3139440b-bae7");
-        assert_eq!(next_run("kimi", "kimi", Some("session_671af367-6584"), true).0, "kimi --session session_671af367-6584");
-        assert_eq!(next_run("droid", "droid", Some("abc"), true), ("droid".to_string(), "fresh"));
-        assert_eq!(next_run("shell", "", Some("abc"), true), (String::new(), "shell"));
+        assert_eq!(next_run("copilot", "copilot", Some("320d40dc-1c11-4d16-bc64-b3a02c2fee33"), true, &none).0, "copilot --resume=320d40dc-1c11-4d16-bc64-b3a02c2fee33");
+        assert_eq!(next_run("qwen", "qwen", Some("3139440b-bae7"), true, &none).0, "qwen --resume 3139440b-bae7");
+        assert_eq!(next_run("kimi", "kimi", Some("session_671af367-6584"), true, &none).0, "kimi --session session_671af367-6584");
+        assert_eq!(next_run("droid", "droid", Some("abc"), true, &none), ("droid".to_string(), "fresh"));
+        assert_eq!(next_run("shell", "", Some("abc"), true, &none), (String::new(), "shell"));
         // The command on its own, from what an older app started it with.
         assert_eq!(fresh_line("claude", "claude 'fix the login bug'"), "claude");
         assert_eq!(fresh_line("agy", "agy -i 'task'"), "agy");
@@ -1238,7 +1341,7 @@ mod tests {
         assert_eq!((s.title.as_str(), s.cwd.display().to_string(), s.agent.as_str()), ("Codex · t1", cwd.clone(), "codex"));
         assert!(shows(&s, "fresh 48 run"), "its agent started again on its own");
         let text = screen::text(&s.inner.lock().unwrap().term, 3000);
-        assert!(text.contains("first 42 run") && text.contains("[After a restart: a new conversation]"), "{text}");
+        assert!(text.contains("first 42 run") && text.contains("[After a restart: a new conversation: echo fresh $((6*8)) run; exec sleep 30]"), "{text}");
         assert_eq!(text.matches("first 42 run").count(), 1, "the task isn't given again: {text}");
         let listed = session_json(&s);
         assert_eq!((listed["status"].as_str(), listed["restored"].as_str()), (Some("running"), Some("fresh")));
@@ -1286,6 +1389,143 @@ mod tests {
         let listed = session_json(&s);
         assert_eq!((listed["status"].as_str(), listed["exit_code"].as_i64(), listed["restored"].as_str()), (Some("exited"), Some(3), Some("exited")));
         assert!(s.inner.lock().unwrap().child.is_none());
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn an_agent_comes_back_with_its_flags_unless_it_stopped_within_seconds_or_was_meant_to_end() {
+        let keep = resume::keep("claude", "claude --model opus --permission-mode plan 'fix the login bug'");
+        let back = |keep: &Keep, guarded: bool, conversation: Option<&str>| agent_comeback("claude", "claude", keep, guarded, conversation, true);
+        let (run, command, how, note, again) = back(&keep, false, Some("0b5e-41"));
+        assert_eq!((run.as_str(), command.as_str(), how, again), ("claude --model opus --permission-mode plan", "claude --model opus --permission-mode plan --resume 0b5e-41", "resumed", true));
+        assert_eq!(note, "[After a restart: continuing the conversation: claude --model opus --permission-mode plan --resume 0b5e-41]");
+        let (_, command, how, note, again) = back(&keep, false, None);
+        assert_eq!((command.as_str(), how, again), ("claude --model opus --permission-mode plan", "fresh", true));
+        assert_eq!(note, "[After a restart: a new conversation: claude --model opus --permission-mode plan]");
+        // It stopped within seconds of the last time: bare, and not its conversation.
+        let (run, command, how, note, again) = back(&keep, true, Some("0b5e-41"));
+        assert_eq!((run.as_str(), command.as_str(), how, again), ("claude", "claude", "fresh", false));
+        assert!(note.contains("stopped within seconds"), "{note}");
+        // Meant to end: a bare agent, and it says why.
+        let (_, command, how, note, _) = back(&resume::keep("claude", "claude -p 'x'"), false, Some("0b5e-41"));
+        assert_eq!((command.as_str(), how), ("claude", "fresh"));
+        assert!(note.contains("answer once and stop"), "{note}");
+        // Nothing kept, nothing more than before.
+        assert!(!back(&Keep::default(), false, None).4);
+    }
+
+    /// A shell session that had `tail -f` in front when its server stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_comes_back_running_what_it_followed_and_holds_what_it_wont_run() {
+        let store = crate::saved::scratch("shellback");
+        let dir = std::env::temp_dir().join(format!("muxen-shellback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let log = dir.join("follow.log");
+        std::fs::write(&log, "one\n").unwrap();
+        let cwd = dir.display().to_string();
+        // Waits (saving as the server does) until the saved front program is `program`.
+        let sees = |state: &State, program: &str| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                save(state, now());
+                if store.all().first().is_some_and(|m| m["foreground"]["program"] == program) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            false
+        };
+        let a = saving_state(&store);
+        start(&a, &json!({ "name": "shell-t1", "agent": "shell", "cwd": cwd, "run": "" })).unwrap();
+        send(&a, &json!({ "name": "shell-t1", "text": format!("tail -f {}", log.display()) })).unwrap();
+        assert!(sees(&a, "tail"), "{:?}", store.all());
+        assert_eq!(store.all()[0]["foreground"]["argv"], json!(["tail", "-f", log.display().to_string()]));
+        dies(&a);
+
+        // Back running it; the note says what, in the same folder.
+        let b = saving_state(&store);
+        restore(&b, true, |_, _| None);
+        let s = b.find("shell-t1").expect("it came back");
+        assert!(shows(&s, "running again: tail -f"), "{}", screen::text(&s.inner.lock().unwrap().term, 50));
+        assert_eq!(session_json(&s)["restored"], "shell");
+        // It's in front again (so a second restart brings it back again), and marked as just started again.
+        assert!(sees(&b, "tail"));
+        assert!(store.all()[0]["restarted"].is_i64());
+        dies(&b);
+
+        // It stopped within seconds: a new shell this time, and the command is held.
+        let c = saving_state(&store);
+        restore(&c, true, |_, _| None);
+        let s = c.find("shell-t1").unwrap();
+        assert!(shows(&s, "[After a restart: a new shell."));
+        // The note is longer than a row, so a row can end in the middle of a word: compare without spaces.
+        assert!(screen::text(&s.inner.lock().unwrap().term, 50).split_whitespace().collect::<String>().contains("stoppedwithinseconds"));
+        let held = session_json(&s)["held"].clone();
+        assert_eq!(held["command"], format!("tail -f {}", log.display()));
+        // Run again by hand: typed into the shell, and no longer held.
+        // (Not while the shell's own setup still runs in front as it starts.)
+        let start_at = Instant::now();
+        while let Err(e) = rerun(&c, &json!({ "name": "shell-t1" })) {
+            assert!(e.contains("something else") && start_at.elapsed() < Duration::from_secs(20), "{e}");
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(session_json(&s)["held"].is_null());
+        assert!(rerun(&c, &json!({ "name": "shell-t1" })).is_err(), "nothing is held now");
+        assert!(sees(&c, "tail"));
+        assert!(store.all()[0]["held"].is_null());
+        stop(&c, &json!({ "name": "shell-t1" })).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_shell_ran_that_isnt_on_the_list_is_held_with_why_and_what_was_started_again_is_cleared_once_it_ran_a_while() {
+        let store = crate::saved::scratch("held");
+        let a = saving_state(&store);
+        let tmp = std::env::temp_dir().canonicalize().unwrap().display().to_string();
+        start(&a, &json!({ "name": "shell-t2", "agent": "shell", "cwd": tmp, "run": "" })).unwrap();
+        send(&a, &json!({ "name": "shell-t2", "text": "sleep 31" })).unwrap();
+        let start_at = Instant::now();
+        while !store.all().first().is_some_and(|m| m["foreground"]["program"] == "sleep") {
+            assert!(start_at.elapsed() < Duration::from_secs(20), "{:?}", store.all());
+            save(&a, now());
+            thread::sleep(Duration::from_millis(100));
+        }
+        let m = &store.all()[0];
+        assert_eq!((m["foreground"]["argv"].is_null(), m["foreground"]["line"].as_str()), (true, Some("sleep 31")));
+        dies(&a);
+        let b = saving_state(&store);
+        restore(&b, true, |_, _| None);
+        let s = b.find("shell-t2").unwrap();
+        assert!(shows(&s, "sleep 31 was not started again"));
+        let held = session_json(&s)["held"].clone();
+        assert_eq!(held["command"], "sleep 31");
+        assert!(held["why"].as_str().unwrap().contains("by themselves"), "{held}");
+        // Restarting it forgets what was held.
+        restart(&b, &json!({ "name": "shell-t2" })).unwrap();
+        assert!(session_json(&s)["held"].is_null());
+        // A restarted mark goes once it ran CRASH_GUARD seconds.
+        s.inner.lock().unwrap().restarted = Some(now() - CRASH_GUARD - 1);
+        save(&b, now());
+        assert!(store.all()[0]["restarted"].is_null());
+        dies(&b);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn an_older_save_without_the_new_keys_still_comes_back() {
+        let store = crate::saved::scratch("oldsave");
+        store.write_meta("codex-old", &json!({ "v": 1, "name": "codex-old", "agent": "codex", "cwd": "/nonexistent/muxen-test", "run": "codex -m gpt-5 'task'", "created": 5 })).unwrap();
+        let b = saving_state(&store);
+        restore(&b, true, |_, _| None);
+        let s = b.find("codex-old").unwrap();
+        assert_eq!(s.keep.flags, ["-m", "gpt-5"]);
+        assert_eq!(s.run, "codex -m gpt-5");
+        let m = meta_json(&s, &s.inner.lock().unwrap());
+        assert_eq!((m["keep"].clone(), m["refused"].is_null(), m["held"].is_null()), (json!(["-m", "gpt-5"]), true, true));
         let _ = std::fs::remove_dir_all(store.root());
     }
 

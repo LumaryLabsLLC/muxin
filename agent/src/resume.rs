@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 const ONCE: &str = "it was started to answer once and stop";
 const AWAY: &str = "it ran in the background or in the cloud";
 const JOB: &str = "it was started to do one job and stop";
+/// Why nothing in a shell is started again when that's turned off.
+pub const OFF: &str = "starting what ran in a shell again is off in Settings";
 
 /// How one agent's command line comes back.
 pub struct Rules {
@@ -375,8 +377,8 @@ const MOSH_VALUES: [&str; 9] = ["--port", "--ssh", "--predict", "--bind-server",
 
 /// Whether an ssh or mosh line is a login to one machine and nothing more:
 /// options, then one destination, and no command to run there (`ssh host
-/// deploy.sh` isn't started again by itself). `-O` (a control command) and
-/// mosh's `--` aren't logins either.
+/// deploy.sh` isn't started again by itself, nor `ssh -o RemoteCommand=…
+/// host`). `-O` (a control command) and mosh's `--` aren't logins either.
 fn one_destination(program: &str, args: &[String]) -> bool {
     let mut destinations = 0;
     let mut words = args.iter();
@@ -396,8 +398,11 @@ fn one_destination(program: &str, args: &[String]) -> bool {
                 }
                 let takes = if program == "ssh" { SSH_VALUES.contains(c) } else { c == 'p' };
                 if takes {
-                    if at + c.len_utf8() == flags.len() {
-                        words.next();
+                    let rest = &flags[at + c.len_utf8()..];
+                    let value = if rest.is_empty() { words.next().map(String::as_str) } else { Some(rest) };
+                    // An option that runs a command there: `-o RemoteCommand=…` (or `-o "RemoteCommand …"`).
+                    if program == "ssh" && c == 'o' && value.is_some_and(|o| o.trim_start().split(['=', ' ', '\t']).next().is_some_and(|k| k.eq_ignore_ascii_case("RemoteCommand"))) {
+                        return false;
                     }
                     break;
                 }
@@ -477,8 +482,12 @@ pub struct Comeback {
 
 /// What a shell session comes back as, from what ran in front of it when it
 /// was saved. `guarded`: what was started again last time stopped within
-/// seconds, so nothing is now. `conversation` gives an agent's conversation.
-pub fn shell_comeback(fg: Option<&Foreground>, held: Option<Held>, guarded: bool, resume: bool, folder_ok: &dyn Fn(&str) -> bool, conversation: &dyn Fn(&str) -> Option<String>) -> Comeback {
+/// seconds, so nothing is now. `rerun`: whether a shell's programs are
+/// started again at all (Settings › Agents); off, the shell comes back on its
+/// own, what ran in it kept to run by hand. `conversation` gives an agent's
+/// conversation.
+#[allow(clippy::too_many_arguments)]
+pub fn shell_comeback(fg: Option<&Foreground>, held: Option<Held>, guarded: bool, resume: bool, rerun: bool, folder_ok: &dyn Fn(&str) -> bool, conversation: &dyn Fn(&str) -> Option<String>) -> Comeback {
     let plain = |note: String, held: Option<Held>| Comeback { command: String::new(), how: "shell", note, held };
     let Some(fg) = fg else { return plain("[After a restart: a new shell]".into(), held) };
     // Not started again: said why, and kept (when it can be typed) to run by hand.
@@ -490,6 +499,9 @@ pub fn shell_comeback(fg: Option<&Foreground>, held: Option<Held>, guarded: bool
         plain(note, kept)
     };
     let Some(argv) = &fg.argv else { return not(&fg.why, None) };
+    if !rerun {
+        return not(OFF, Some(argv));
+    }
     if guarded {
         return not("it stopped within seconds of being started again last time", Some(argv));
     }
@@ -687,10 +699,10 @@ mod tests {
         assert_eq!(c("ssh -i key host"), Ok(w("ssh -i key host")));
         assert_eq!(c("mosh host"), Ok(w("mosh host")));
         // ssh and mosh: a login to one machine comes back, a command run there never does.
-        for line in ["ssh host", "ssh -p 2222 host", "ssh -p2222 -l me host", "ssh -N -L 8080:x:80 host", "ssh -tt -J jump host", "mosh --ssh=ssh -p 22 host", "mosh -p 60001 host"] {
+        for line in ["ssh host", "ssh -p 2222 host", "ssh -p2222 -l me host", "ssh -N -L 8080:x:80 host", "ssh -tt -J jump host", "ssh -o ServerAliveInterval=30 -oProxyJump=jump host", "mosh --ssh=ssh -p 22 host", "mosh -p 60001 host"] {
             assert_eq!(c(line), Ok(w(line)), "{line}");
         }
-        for line in ["ssh host deploy.sh", "ssh host rm -rf x", "ssh -t host sudo reboot", "ssh -p 2222 host ls", "ssh -O exit host", "ssh", "mosh host -- top", "mosh host htop"] {
+        for line in ["ssh host deploy.sh", "ssh host rm -rf x", "ssh -t host sudo reboot", "ssh -p 2222 host ls", "ssh -O exit host", "ssh -o RemoteCommand=make\\ deploy host", "ssh -oRemoteCommand=ls host", "ssh -o 'remotecommand ls' host", "ssh -t -o RemoteCommand=top host", "ssh", "mosh host -- top", "mosh host htop"] {
             assert_eq!(c(line), Err("it ran a command on the other machine".to_string()), "{line}");
         }
         assert_eq!(c("tail -f /var/log/x"), Ok(w("tail -f /var/log/x")));
@@ -724,7 +736,7 @@ mod tests {
             Foreground { program, argv, why, line: if own { String::new() } else { line.to_string() }, cwd: cwd.map(String::from), ..Default::default() }
         };
         let (any, none) = (&|_: &str| true, &|_: &str| None);
-        let back = |fg: &Foreground, guarded: bool, convo: &dyn Fn(&str) -> Option<String>, ok: &dyn Fn(&str) -> bool| shell_comeback(Some(fg), None, guarded, true, ok, convo);
+        let back = |fg: &Foreground, guarded: bool, convo: &dyn Fn(&str) -> Option<String>, ok: &dyn Fn(&str) -> bool| shell_comeback(Some(fg), None, guarded, true, true, ok, convo);
         let c = back(&fg("npm run dev", Some("/srv/app")), false, none, any);
         assert_eq!(c.command, "cd /srv/app && npm run dev; exec \"$SHELL\" -l");
         assert_eq!((c.how, c.note.as_str(), c.held), ("shell", "[After a restart: running again: npm run dev]", None));
@@ -749,7 +761,16 @@ mod tests {
         // Meant to end (an agent's -p): not started, and not offered either.
         let c = back(&fg("claude -p x", None), false, none, any);
         assert!(c.command.is_empty() && c.held.is_none() && c.note.contains("answer once and stop"), "{}", c.note);
-        assert_eq!(shell_comeback(None, None, false, true, any, none).note, "[After a restart: a new shell]");
+        assert_eq!(shell_comeback(None, None, false, true, true, any, none).note, "[After a restart: a new shell]");
+        // Turned off in Settings: nothing is started again, an agent neither; what it can be is kept to run by hand.
+        for line in ["npm run dev", "ssh host", "tail -f x"] {
+            let c = shell_comeback(Some(&fg(line, None)), None, false, true, false, any, none);
+            assert_eq!((c.command.as_str(), c.how), ("", "shell"), "{line}");
+            assert_eq!(c.held, Some((line.to_string(), OFF.to_string())), "{line}");
+            assert!(c.note.contains("was not started again: starting what ran in a shell again is off"), "{}", c.note);
+        }
+        let c = shell_comeback(Some(&agent), None, false, true, false, any, &|_| Some("abc-1".to_string()));
+        assert!(c.command.is_empty() && c.held.is_none(), "{c:?}");
     }
 
     #[test]

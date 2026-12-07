@@ -1,8 +1,8 @@
 //! What the user chose for the agents on this machine, in Settings › Agents
-//! of any of their Muxins: `hooks` (hooks.rs) and `resume`, whether agents
-//! continue their conversations after a restart (daemon.rs); starting
-//! helpers later. Each app sends its own choices with when they
-//! were made, `{"hooks": {"on": false, "at": 1793979274}}` (0: a default
+//! of any of their Muxins: `hooks` (hooks.rs), `resume`, whether agents
+//! continue their conversations after a restart, `rerun`, whether what ran
+//! in a shell is started again then (daemon.rs, resume.rs), and `helpers`.
+//! Each app sends its own choices with when they were made, `{"hooks": {"on": false, "at": 1793979274}}` (0: a default
 //! nobody changed). The newest wins and is kept here, `~/.muxen/settings.json`,
 //! and goes back in `discover`'s reply: so a Mac and an iPad agree, and a
 //! machine that was away when a choice was made gets it once it's back.

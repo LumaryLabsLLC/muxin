@@ -295,7 +295,7 @@ pub fn serve() -> i32 {
         closing: Mutex::new(Vec::new()),
     });
     // What the last server here had (clients wait meanwhile: it's listening).
-    restore(&state, resume_on(), conversation_of);
+    restore(&state, resume_on(), rerun_on(), conversation_of);
     let saver = state.clone();
     thread::spawn(move || loop {
         thread::sleep(SAVE_EVERY);
@@ -801,6 +801,12 @@ fn resume_on() -> bool {
     crate::settings::on(&crate::settings::kept(), "resume", true)
 }
 
+/// Whether what ran in a shell (ssh, a dev server, tail -f) is started again
+/// after a restart (Settings › Agents, kept by settings.rs). On unless turned off.
+fn rerun_on() -> bool {
+    crate::settings::on(&crate::settings::kept(), "rerun", true)
+}
+
 /// The conversation a session's agent last reported (states.rs), when it was
 /// that agent's own.
 fn conversation_of(name: &str, agent: &str) -> Option<String> {
@@ -921,9 +927,11 @@ fn agent_comeback(agent: &str, fresh: &str, keep: &Keep, guarded: bool, conversa
 /// (this build or another's): the list, titles, folders and screens, with
 /// their programs started again. An agent whose conversation is known
 /// continues it when `resume` says so (Settings › Agents); others start
-/// fresh, without the task they were first given, and a shell is a new
-/// shell. One whose program had exited comes back as it was.
-fn restore(state: &Arc<State>, resume: bool, conversation: impl Fn(&str, &str) -> Option<String>) {
+/// fresh, without the task they were first given. A shell comes back with
+/// what ran in it when that's on resume.rs's lists and `rerun` says so
+/// (Settings › Agents), else a new shell. One whose program had exited comes
+/// back as it was.
+fn restore(state: &Arc<State>, resume: bool, rerun: bool, conversation: impl Fn(&str, &str) -> Option<String>) {
     let Some(store) = state.store.clone() else { return };
     for meta in store.all() {
         let name = str_of(&meta, "name").to_string();
@@ -951,7 +959,7 @@ fn restore(state: &Arc<State>, resume: bool, conversation: impl Fn(&str, &str) -
         if is_shell {
             if exited.is_none() {
                 let fg = resume::Foreground::from_json(&meta["foreground"]);
-                let c = resume::shell_comeback(fg.as_ref(), held.take(), guarded, resume, &|dir| sys::expand_home(dir).is_dir(), &|agent| conversation(&name, agent));
+                let c = resume::shell_comeback(fg.as_ref(), held.take(), guarded, resume, rerun, &|dir| sys::expand_home(dir).is_dir(), &|agent| conversation(&name, agent));
                 (command, how, note, held, again) = (c.command.clone(), c.how, c.note, c.held, !c.command.is_empty());
             }
         } else {
@@ -1336,7 +1344,7 @@ mod tests {
         dies(&a);
 
         let b = saving_state(&store);
-        restore(&b, false, |_, _| Some("abc-123".into()));
+        restore(&b, false, true, |_, _| Some("abc-123".into()));
         let s = b.find("codex-t1").expect("it came back");
         assert_eq!((s.title.as_str(), s.cwd.display().to_string(), s.agent.as_str()), ("Codex · t1", cwd.clone(), "codex"));
         assert!(shows(&s, "fresh 48 run"), "its agent started again on its own");
@@ -1384,7 +1392,7 @@ mod tests {
         dies(&a);
         // A crashed one comes back as it was: exited, nothing started.
         let b = saving_state(&store);
-        restore(&b, true, |_, _| None);
+        restore(&b, true, true, |_, _| None);
         let s = b.find("codex-crash").unwrap();
         let listed = session_json(&s);
         assert_eq!((listed["status"].as_str(), listed["exit_code"].as_i64(), listed["restored"].as_str()), (Some("exited"), Some(3), Some("exited")));
@@ -1446,7 +1454,7 @@ mod tests {
 
         // Back running it; the note says what, in the same folder.
         let b = saving_state(&store);
-        restore(&b, true, |_, _| None);
+        restore(&b, true, true, |_, _| None);
         let s = b.find("shell-t1").expect("it came back");
         assert!(shows(&s, "running again: tail -f"), "{}", screen::text(&s.inner.lock().unwrap().term, 50));
         assert_eq!(session_json(&s)["restored"], "shell");
@@ -1457,7 +1465,7 @@ mod tests {
 
         // It stopped within seconds: a new shell this time, and the command is held.
         let c = saving_state(&store);
-        restore(&c, true, |_, _| None);
+        restore(&c, true, true, |_, _| None);
         let s = c.find("shell-t1").unwrap();
         assert!(shows(&s, "[After a restart: a new shell."));
         // The note is longer than a row, so a row can end in the middle of a word: compare without spaces.
@@ -1498,7 +1506,7 @@ mod tests {
         assert_eq!((m["foreground"]["argv"].is_null(), m["foreground"]["line"].as_str()), (true, Some("sleep 31")));
         dies(&a);
         let b = saving_state(&store);
-        restore(&b, true, |_, _| None);
+        restore(&b, true, true, |_, _| None);
         let s = b.find("shell-t2").unwrap();
         assert!(shows(&s, "sleep 31 was not started again"));
         let held = session_json(&s)["held"].clone();
@@ -1520,7 +1528,7 @@ mod tests {
         let store = crate::saved::scratch("oldsave");
         store.write_meta("codex-old", &json!({ "v": 1, "name": "codex-old", "agent": "codex", "cwd": "/nonexistent/muxen-test", "run": "codex -m gpt-5 'task'", "created": 5 })).unwrap();
         let b = saving_state(&store);
-        restore(&b, true, |_, _| None);
+        restore(&b, true, true, |_, _| None);
         let s = b.find("codex-old").unwrap();
         assert_eq!(s.keep.flags, ["-m", "gpt-5"]);
         assert_eq!(s.run, "codex -m gpt-5");
@@ -1535,7 +1543,7 @@ mod tests {
         store.write_meta("claude-gone", &json!({ "v": 1, "name": "claude-gone", "agent": "claude", "cwd": "/nonexistent/muxen-test", "run": "claude", "created": 5 })).unwrap();
         store.write_meta("box-7k2m9q", &json!({ "v": 1, "name": "box-7k2m9q", "agent": "claude", "cwd": "/tmp", "run": "docker start c", "created": 6 })).unwrap();
         let b = saving_state(&store);
-        restore(&b, true, |_, _| Some("abc".into()));
+        restore(&b, true, true, |_, _| Some("abc".into()));
         assert!(b.find("box-7k2m9q").is_none(), "a box pauses instead");
         assert_eq!(store.names(), vec!["claude-gone".to_string()]);
         let s = b.find("claude-gone").unwrap();

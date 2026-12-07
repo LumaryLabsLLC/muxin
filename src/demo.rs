@@ -845,7 +845,7 @@ impl World {
                     SessionInfo { box_id: Some("box-7k2m9q".into()), ..session("box-7k2m9q", "claude", "Claude Code", "Add rate limit headers", "/home/ci/muxen/boxes/box-7k2m9q/repo", true, 9, 0) },
                 ],
             ),
-            "pebble" => (vec!["claude", "codex", "kimi"], vec![session("claude-5d2e", "claude", "Claude Code", "Docs refresh", "/home/ci/docs", false, 26, 0)]),
+            "pebble" => (vec!["claude", "codex", "kimi", "freehand"], vec![session("claude-5d2e", "claude", "Claude Code", "Docs refresh", "/home/ci/docs", false, 26, 0)]),
             "dev-1" | "sandbox" => (vec!["claude", "codex"], Vec::new()),
             "win-test" => (vec!["claude"], Vec::new()),
             _ => (Vec::new(), Vec::new()),

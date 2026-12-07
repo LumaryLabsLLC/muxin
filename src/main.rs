@@ -516,7 +516,7 @@ struct ScheduleAddArgs {
     /// A shell command to run
     #[arg(long)]
     command: Option<String>,
-    /// Or an agent session: claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi
+    /// Or an agent session: claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi, freehand
     #[arg(long = "agent")]
     cli: Option<String>,
     /// What the agent is asked
@@ -1158,7 +1158,7 @@ enum SessionCommand {
     /// List sessions (and which agents each machine has)
     #[command(alias = "list")]
     Ls(SessionLsArgs),
-    /// Start an agent (claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi) or a shell on a machine
+    /// Start an agent (claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi, freehand) or a shell on a machine
     Start(SessionStartArgs),
     /// Print a session's screen and recent scrollback
     Read(SessionReadArgs),
@@ -1284,7 +1284,7 @@ struct SessionStartArgs {
     /// Machine id or name (from inside a session, it can be left out: a helper starts on that session's machine)
     #[arg(value_name = "MACHINE")]
     machine: String,
-    /// claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi or shell
+    /// claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi, freehand or shell
     #[arg(value_name = "AGENT")]
     kind: Option<String>,
     /// Folder on the machine (default: home; for a helper, its parent's folder)
@@ -1345,7 +1345,7 @@ struct SessionHandoffArgs {
     agent: AgentArgs,
     /// Session id (<machine-id>/<name>), unique name, or a box id
     session_id: String,
-    /// The agent to hand it to: claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid or kimi
+    /// The agent to hand it to: claude, codex, opencode, gemini, agy, amp, pi, copilot, cursor, qwen, droid, kimi or freehand
     to: String,
     /// Keep the old session running too
     #[arg(long)]

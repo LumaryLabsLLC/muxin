@@ -140,6 +140,10 @@ struct Inner {
     /// The last keys or size change from someone at the terminal: what the
     /// program prints right after is an echo or a redraw, not work (alerts).
     last_input: i64,
+    /// When a person at an attached terminal last typed, and whether what they
+    /// typed is still unsent (no Enter, Ctrl-C or Esc since): a `send` made
+    /// for an agent waits for them (see `send`).
+    typed: (i64, bool),
     /// Bumped on every (re)start so an old reader thread stops quietly.
     generation: u64,
     /// The command line running now: `run`, or what continues its agent's conversation.
@@ -472,6 +476,7 @@ fn new_session(state: &State, name: String, agent: String, title: String, cwd: P
             last_output: now(),
             screen_sig: 0,
             last_input: 0,
+            typed: (0, false),
             generation: 0,
             command: run.clone(),
             restored: None,
@@ -621,7 +626,7 @@ fn pump(state: &State, s: &Session, mut reader: Box<dyn Read + Send>, generation
         }
         // The program said what it's doing (the last word counts).
         if let Some(asked) = said.last() {
-            crate::states::from_escape(&s.name, *asked);
+            crate::states::from_escape(&s.name, asked);
         }
     }
 
@@ -1013,11 +1018,42 @@ fn restore(state: &Arc<State>, resume: bool, rerun: bool, conversation: impl Fn(
     }
 }
 
+/// How long a person's typing holds back a `send` made for an agent: a quiet
+/// moment after their last key, and longer while what they typed is unsent.
+const TYPING_QUIET_SECS: i64 = 3;
+const DRAFT_HOLD_SECS: i64 = 60;
+
+/// The start of a bracketed paste: what follows is pasted, new lines and all.
+const PASTE: &[u8] = b"\x1b[200~";
+
+/// A person's `typed` state after they typed `bytes` at `now`: Enter, Ctrl-C
+/// or a lone Esc sends or drops what they typed; keys that write nothing (an
+/// arrow, a function key) start no draft. A paste is a draft, its new lines
+/// too: it waits for the Enter after it.
+fn after_keys((_, draft): (i64, bool), bytes: &[u8], now: i64) -> (i64, bool) {
+    if bytes.starts_with(PASTE) {
+        return (now, true);
+    }
+    let ends = bytes.iter().any(|b| matches!(b, b'\r' | 3)) || bytes == [0x1b];
+    // A letter in any script writes too: UTF-8 is all bytes from 0x80 (an accent, an input method's text).
+    let writes = bytes.first() != Some(&0x1b) && bytes.iter().any(|b| b.is_ascii_graphic() || *b == b' ' || *b >= 0x80);
+    (now, !ends && (draft || writes))
+}
+
+/// A person is typing there now, by `typed`.
+fn typing((at, draft): (i64, bool), now: i64) -> bool {
+    now - at < TYPING_QUIET_SECS || (draft && now - at < DRAFT_HOLD_SECS)
+}
+
 fn send(state: &State, req: &Value) -> Result<Value, String> {
     let name = str_of(req, "name");
     let s = state.find(name).ok_or_else(|| format!("no session called {name}"))?;
     let text = str_of(req, "text");
     let enter = req["enter"].as_bool().unwrap_or(true);
+    // Typed for an agent: not into what a person is typing there.
+    if req["unless_typing"].as_bool() == Some(true) && typing(s.inner.lock().unwrap().typed, now()) {
+        return Err(format!("someone is typing in {name}; try again in a minute"));
+    }
     s.input(text.as_bytes())?;
     if enter {
         // Enter on its own, a moment later: typed together, agents' input
@@ -1106,6 +1142,10 @@ fn attach(state: &State, mut stream: Stream, req: &Value) {
         match proto::read_frame(&mut stream) {
             Ok(_) if watch_only => {}
             Ok((proto::DATA, bytes)) => {
+                {
+                    let mut i = s.inner.lock().unwrap();
+                    i.typed = after_keys(i.typed, &bytes, now());
+                }
                 let _ = s.input(&bytes);
             }
             Ok((proto::RESIZE, p)) if p.len() == 4 => {
@@ -1285,6 +1325,43 @@ mod tests {
         assert!(said.is_some() && said < note, "{screen:?}");
         let _ = stop(&state, &json!({ "name": "sync-hangs" }));
         let _ = stop(&state, &json!({ "name": "sync-dies" }));
+    }
+
+    #[test]
+    fn a_draft_holds_sends_for_agents_until_it_is_sent_dropped_or_left() {
+        let draft = after_keys((0, false), b"half a dra", 100);
+        assert!(typing(draft, 101) && typing(draft, 159), "unsent");
+        assert!(!typing(draft, 160), "left a minute");
+        let sent = after_keys(draft, b"\r", 110);
+        assert!(typing(sent, 112) && !typing(sent, 113), "a quiet moment after Enter");
+        assert!(!typing(after_keys(draft, b"\x03", 110), 113), "Ctrl-C drops it");
+        assert!(!typing(after_keys(draft, b"\x1b", 110), 113), "Esc drops it");
+        assert!(!typing(after_keys((0, false), b"\x1b[A", 100), 103), "an arrow starts none");
+        assert!(after_keys(after_keys((0, false), b"a", 100), b"\x1b[D", 101).1, "an arrow keeps one");
+        // Not only ASCII: an accent, an input method's text.
+        assert!(typing(after_keys((0, false), "é".as_bytes(), 100), 150), "an accented letter");
+        assert!(typing(after_keys((0, false), "你好".as_bytes(), 100), 150), "Pinyin's text");
+        // A paste waits for its Enter, new lines and all.
+        let pasted = after_keys((0, false), b"\x1b[200~line one\rline two\x1b[201~", 100);
+        assert!(typing(pasted, 150), "a paste");
+        assert!(!typing(after_keys(pasted, b"\r", 110), 113), "its Enter sends it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_send_for_an_agent_waits_while_a_person_types_and_others_dont() {
+        let state = test_state();
+        let cwd = std::env::temp_dir().display().to_string();
+        start(&state, &json!({ "name": "typing", "cwd": cwd, "run": "cat >/dev/null" })).unwrap();
+        let for_agent = json!({ "name": "typing", "text": "from an agent", "unless_typing": true });
+        assert!(send(&state, &for_agent).is_ok(), "nobody typing");
+        state.find("typing").unwrap().inner.lock().unwrap().typed = after_keys((0, false), b"half a dra", now());
+        let held = send(&state, &for_agent).unwrap_err();
+        assert!(held.contains("someone is typing"), "{held}");
+        assert!(send(&state, &json!({ "name": "typing", "text": "1", "enter": false })).is_ok(), "the person's own answer goes");
+        state.find("typing").unwrap().inner.lock().unwrap().typed = (now() - 5, false);
+        assert!(send(&state, &for_agent).is_ok(), "sent, and a moment passed");
+        let _ = stop(&state, &json!({ "name": "typing" }));
     }
 
     /// The session server dies (its programs with it), leaving what it saved.

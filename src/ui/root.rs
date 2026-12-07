@@ -3399,7 +3399,10 @@ impl Root {
             };
             (theme.accent, op.title.clone(), detail, Click::Op(op.id))
         } else if let Some(x) = needs_you {
-            (theme.warning, format!("{} on {} needs you", who(x), machine_name(&x.machine_id)), x.title.clone(), Click::Session(x.id.clone()))
+            // With only one asking, say what it asks.
+            let alone = s.sessions.iter().filter(|y| y.mark() == crate::fleet::sessions::Mark::NeedsYou).count() == 1;
+            let detail = x.asks_text().filter(|_| alone).unwrap_or_else(|| x.title.clone());
+            (theme.warning, format!("{} on {} needs you", who(x), machine_name(&x.machine_id)), detail, Click::Session(x.id.clone()))
         } else if let Some(x) = working.first() {
             let title = match working.len() {
                 1 => format!("{} is working on {}", who(x), machine_name(&x.machine_id)),

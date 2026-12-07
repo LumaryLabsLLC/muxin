@@ -814,6 +814,9 @@ impl World {
             keep: false,
             app: None,
             app_session: None,
+            state_kind: None,
+            state_msg: None,
+            state_progress: None,
         };
         let (agents, sessions): (Vec<&str>, Vec<SessionInfo>) = match machine_id {
             "forge" => (
@@ -1013,6 +1016,9 @@ impl World {
             keep: false,
             app: None,
             app_session: None,
+            state_kind: None,
+            state_msg: None,
+            state_progress: None,
         }
     }
 

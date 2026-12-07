@@ -244,7 +244,16 @@ impl Root {
                     m @ (Mark::NeedsYou | Mark::Done) => (m.label(), super::sessions::mark_color(theme, m)),
                     _ => ("Idle", theme.text_placeholder),
                 };
-                now.push(now_row(theme, kit::tile(glyph, gf, gt, 18.).into_any_element(), x.title.clone(), state, color, inner));
+                // What it asks goes after its title; how far along it is goes after "Working…".
+                let text = match x.asks_text().filter(|_| x.mark() == Mark::NeedsYou) {
+                    Some(asks) => format!("{} · {asks}", x.title),
+                    None => x.title.clone(),
+                };
+                let state = match (x.mark(), x.progress_text()) {
+                    (Mark::Working, Some(p)) => format!("{state} · {p}"),
+                    _ => state.to_string(),
+                };
+                now.push(now_row_owned(theme, kit::tile(glyph, gf, gt, 18.).into_any_element(), text, state, color, inner));
             }
             if extra > 0 {
                 now.push(now_row(theme, kit::color_tile("square-terminal", 18.).into_any_element(), format!("{} more sessions", extra + 1), "", theme.text_placeholder, inner));

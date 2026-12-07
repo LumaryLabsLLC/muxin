@@ -991,7 +991,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "session_send",
-            "description": "Type text into a session, then press Enter (unless enter=false). Answers an agent's question or gives it a new instruction. Only send what the user asked you to.",
+            "description": "Type text into a session, then press Enter (unless enter=false). Answers an agent's question or gives it a new instruction. Only send what the user asked you to. While a person is typing in that session it isn't sent (an error says so): try again in a minute.",
             "inputSchema": schema(json!({
                 "session": { "type": "string", "description": SESSION_ID },
                 "text": { "type": "string", "description": "Text to type." },

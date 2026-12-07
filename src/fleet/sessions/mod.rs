@@ -145,6 +145,10 @@ pub struct SessionInfo {
     pub restored: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored_at: Option<DateTime<Utc>>,
+    /// What ran in front of its shell before a restart and wasn't started
+    /// again by itself: the command and why. `Control::Rerun` runs it once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
     /// The session that started this one (a helper): `<machine-id>/<name>`.
     /// An agent in a Muxin session started it through Muxin's MCP server or
     /// CLI. It ends with that session unless `keep`.
@@ -447,9 +451,18 @@ pub struct DirectSession {
     windows: bool,
 }
 
+/// A command held after a restart, and why it wasn't started again by itself.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Held {
+    pub command: String,
+    pub why: String,
+}
+
 pub enum Control<'a> {
     Stop,
     Restart,
+    /// Runs the held command once, at the shell's prompt.
+    Rerun,
     Send { text: &'a str, enter: bool },
     /// Typed for an agent or a script (`session_send`): it waits while a
     /// person is typing in the session (see agent/src/daemon.rs, `send`).
@@ -758,6 +771,7 @@ impl Engine {
         let request = match &action {
             Control::Stop => json!({ "op": "stop", "name": name }),
             Control::Restart => json!({ "op": "restart", "name": name }),
+            Control::Rerun => json!({ "op": "rerun", "name": name }),
             Control::Send { text, enter } => json!({ "op": "send", "name": name, "text": text, "enter": enter }),
             Control::SendUnlessTyping { text, enter } => json!({ "op": "send", "name": name, "text": text, "enter": enter, "unless_typing": true }),
             Control::Read { lines } => json!({ "op": "read", "name": name, "lines": lines.clamp(&1, &50_000) }),
@@ -847,6 +861,7 @@ impl Engine {
             box_id: None,
             restored: None,
             restored_at: None,
+            held: None,
             parent: None,
             keep: false,
             app: None,
@@ -1081,6 +1096,10 @@ pub(crate) fn parse_discovery(spec: &MachineSpec, reply: &Value) -> MachineSessi
             box_id: crate::fleet::boxes::box_of_session(&name, &found.boxes).map(|b| b.id.clone()),
             restored: s["restored"].as_str().filter(|r| !r.is_empty()).map(str::to_string),
             restored_at: ts(&s["restored_at"]),
+            held: s["held"]["command"].as_str().filter(|c| !c.is_empty()).map(|command| Held {
+                command: command.to_string(),
+                why: s["held"]["why"].as_str().unwrap_or("").to_string(),
+            }),
             // A parent here is a name; one on another machine is already `<machine-id>/<name>`.
             parent: s["parent"].as_str().filter(|p| !p.is_empty()).map(|p| if p.contains('/') { p.to_string() } else { format!("{}/{p}", spec.id) }),
             keep: s["keep"].as_bool().unwrap_or(false),
@@ -1260,6 +1279,20 @@ mod tests {
         let shell = found.sessions.iter().find(|s| s.name == "shell-cd34").unwrap();
         assert!(shell.restored.is_none() && shell.restored_text().is_none());
         assert!(serde_json::to_value(shell).unwrap().get("restored").is_none());
+    }
+
+    #[test]
+    fn a_command_held_after_a_restart_is_read_with_its_why() {
+        let mut r = reply(1000, 900, json!([]));
+        r["sessions"][1]["held"] = json!({ "command": "make deploy", "why": "it isn't one of the programs that are started again by themselves" });
+        r["sessions"][0]["held"] = json!({ "command": "", "why": "x" });
+        let found = parse_discovery(&spec("beelink"), &r);
+        let shell = found.sessions.iter().find(|s| s.name == "shell-cd34").unwrap();
+        let held = shell.held.as_ref().unwrap();
+        assert_eq!((held.command.as_str(), held.why.starts_with("it isn't")), ("make deploy", true));
+        // An empty command or an older agent's null: nothing held.
+        let claude = found.sessions.iter().find(|s| s.name == "claude-ab12").unwrap();
+        assert!(claude.held.is_none() && serde_json::to_value(claude).unwrap().get("held").is_none());
     }
 
     #[test]

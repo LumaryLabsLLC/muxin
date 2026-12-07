@@ -1119,11 +1119,13 @@ impl SettingsPage {
             (true, names) => format!("On for {}.", some_names(names)),
         };
         let resume = self.engine.settings().agents.resume;
+        let rerun = self.engine.settings().agents.rerun;
         let helpers = self.engine.settings().agents.helpers;
         let in_sidebar = cx.global::<Appearance>().sidebar_agents;
         let engine = self.engine.clone();
         let engine2 = self.engine.clone();
         let engine3 = self.engine.clone();
+        let engine4 = self.engine.clone();
         div()
             .flex()
             .flex_col()
@@ -1155,6 +1157,15 @@ impl SettingsPage {
                     .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child(
                         "Sessions come back after a machine restarts. With this on, those agents continue their conversation. Off, they start a new one.",
                     ))
+                    .child(div().h(px(6.)))
+                    .child(kit::checkbox(theme, "agent-rerun", rerun, "Start what ran in a shell again after a restart", move |on, _, cx| {
+                        let mut s = engine4.settings();
+                        s.agents.rerun = *on;
+                        let _ = engine4.update_settings(s);
+                        cx.refresh_windows();
+                    }))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child("An ssh login, a dev server, tail -f or top comes back running. Anything else waits for Run again."))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Off, every shell comes back on its own."))
                     .child(div().h(px(6.)))
                     .child(kit::checkbox(theme, "agent-helpers", helpers, "Agents may start helper sessions", move |on, _, cx| {
                         let mut s = engine3.settings();

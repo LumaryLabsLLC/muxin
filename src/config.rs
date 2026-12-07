@@ -698,30 +698,36 @@ pub struct AgentSettings {
     /// restarting) either way; with this, the agents whose hooks say their
     /// conversation continue it there. Off, they start fresh.
     pub resume: bool,
+    /// What ran in a shell session (an ssh login, a dev server, `tail -f`)
+    /// is started again after a restart, when it's one of the programs the
+    /// agent starts again by itself (agent/src/resume.rs). Off, the shell
+    /// comes back on its own, with Run again for what ran in it.
+    pub rerun: bool,
     /// Agents in Muxin's sessions may start other sessions (helpers) through
     /// Muxin's MCP server or CLI; they end with the session that started them
     /// unless kept. Off, starting one from inside a session is refused.
     pub helpers: bool,
-    /// When each was last changed (unix seconds), by name ("hooks", "resume", "helpers").
+    /// When each was last changed (unix seconds), by name ("hooks", "resume", "rerun", "helpers").
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub changed: std::collections::BTreeMap<String, i64>,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        AgentSettings { hooks: true, resume: true, helpers: true, changed: Default::default() }
+        AgentSettings { hooks: true, resume: true, rerun: true, helpers: true, changed: Default::default() }
     }
 }
 
 impl AgentSettings {
-    fn choices(&self) -> [(&'static str, bool); 3] {
-        [("hooks", self.hooks), ("resume", self.resume), ("helpers", self.helpers)]
+    fn choices(&self) -> [(&'static str, bool); 4] {
+        [("hooks", self.hooks), ("resume", self.resume), ("rerun", self.rerun), ("helpers", self.helpers)]
     }
 
     fn set(&mut self, name: &str, on: bool) {
         match name {
             "hooks" => self.hooks = on,
             "resume" => self.resume = on,
+            "rerun" => self.rerun = on,
             "helpers" => self.helpers = on,
             _ => {}
         }
@@ -1103,12 +1109,12 @@ mod tests {
         use super::*;
         // On by default, never changed: sent with 0, nothing in the file.
         let mut a = AgentSettings::default();
-        assert_eq!(a.for_machines(), serde_json::json!({ "hooks": { "on": true, "at": 0 }, "resume": { "on": true, "at": 0 }, "helpers": { "on": true, "at": 0 } }));
+        assert_eq!(a.for_machines(), serde_json::json!({ "hooks": { "on": true, "at": 0 }, "resume": { "on": true, "at": 0 }, "rerun": { "on": true, "at": 0 }, "helpers": { "on": true, "at": 0 } }));
         let text = toml::to_string(&Settings::default()).unwrap();
-        assert!(text.contains("[agents]\nhooks = true\nresume = true\nhelpers = true\n") && !text.contains("changed"), "{text}");
-        // A config.toml from before resume and helpers: on.
+        assert!(text.contains("[agents]\nhooks = true\nresume = true\nrerun = true\nhelpers = true\n") && !text.contains("changed"), "{text}");
+        // A config.toml from before resume, rerun and helpers: on.
         let old: Settings = toml::from_str("[agents]\nhooks = false\n").unwrap();
-        assert!(!old.agents.hooks && old.agents.resume && old.agents.helpers);
+        assert!(!old.agents.hooks && old.agents.resume && old.agents.rerun && old.agents.helpers);
         // Turned off here: when goes with it.
         let before = a.clone();
         a.hooks = false;
@@ -1140,6 +1146,12 @@ mod tests {
         a.helpers = true;
         a.stamp(&before, 700);
         assert_eq!(a.for_machines()["helpers"], serde_json::json!({ "on": true, "at": 700 }));
+        // Starting a shell's programs again: its own choice, sent and taken back like the others.
+        let before = a.clone();
+        a.rerun = false;
+        a.stamp(&before, 800);
+        assert_eq!((a.for_machines()["rerun"].clone(), a.changed["resume"]), (serde_json::json!({ "on": false, "at": 800 }), 500));
+        assert!(a.adopt(&serde_json::json!({ "rerun": { "on": true, "at": 900 } })) && a.rerun);
     }
 
     #[test]

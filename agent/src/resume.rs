@@ -414,11 +414,25 @@ fn one_destination(program: &str, args: &[String]) -> bool {
     destinations == 1
 }
 
+/// A command line as the program says it now. One that renamed itself
+/// (Node's `process.title`, which npm sets to "npm run dev") wrote the name
+/// over its arguments: one word with spaces, then empty ones. Its words are
+/// that name's.
+#[cfg(any(unix, test))]
+fn retitled(mut argv: Vec<String>) -> Vec<String> {
+    let empty = argv.iter().rev().take_while(|w| w.is_empty()).count();
+    argv.truncate(argv.len() - empty);
+    if empty > 0 && argv.len() == 1 && argv[0].contains(' ') {
+        return argv[0].split_whitespace().map(str::to_string).collect();
+    }
+    argv
+}
+
 /// What runs in front of a shell now, as seen at `now`.
 #[cfg(unix)]
 pub fn observe(pid: i32, now: i64) -> Foreground {
     let mut fg = Foreground { pid, since: now, ..Default::default() };
-    let Some(argv) = argv_of(pid).filter(|a| !a.is_empty()) else { return fg };
+    let Some(argv) = argv_of(pid).map(retitled).filter(|a| !a.is_empty()) else { return fg };
     let (program, result) = classify(&argv);
     fg.program = program;
     fg.cwd = cwd_of(pid);
@@ -716,6 +730,14 @@ mod tests {
         assert_eq!(c("yarn start"), Ok(w("yarn start")));
         // The script a package tool is run as.
         assert_eq!(classify(&w("node /usr/lib/node_modules/npm/bin/npm run dev")).1, Ok(w("npm run dev")));
+        // npm renames itself: its arguments read back as "npm run dev" and empty words (Linux and macOS alike).
+        let renamed = |title: &str, empty: usize| retitled(std::iter::once(title.to_string()).chain(std::iter::repeat_n(String::new(), empty)).collect());
+        assert_eq!(classify(&renamed("npm run dev", 57)).1, Ok(w("npm run dev")));
+        assert_eq!(classify(&renamed("npm run deploy", 3)).1.map_err(|_| ()), Err(()));
+        assert_eq!(join(&renamed("npm run dev", 3)), "npm run dev");
+        // A name with spaces that wasn't written over anything stays one word.
+        assert_eq!(retitled(vec!["/Applications/My App.app/Contents/MacOS/x".into()]), vec!["/Applications/My App.app/Contents/MacOS/x".to_string()]);
+        assert_eq!(retitled(w("tail -f x")), w("tail -f x"));
         for line in ["npm run", "npm run deploy", "npm run build", "npm install", "npm publish", "make", "less x", "man ls", "env X=1 claude", "sudo ssh host", "nohup npm run dev", "bash deploy.sh", "node server.js", "sandbox-exec -f p claude"] {
             assert!(c(line).is_err(), "{line}");
         }

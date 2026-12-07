@@ -203,7 +203,7 @@ fn meaning(input: &Value) -> Option<Option<&'static str>> {
 }
 
 /// What a hook that needs the person asks: why, and a line for them.
-fn asks(input: &Value) -> (Option<&'static str>, Option<String>) {
+fn asks(agent: &str, input: &Value) -> (Option<&'static str>, Option<String>) {
     let event = input["hook_event_name"].as_str().unwrap_or("");
     let kind = input["notification_type"].as_str().unwrap_or("").to_lowercase();
     let message = input["message"].as_str().and_then(clean_msg);
@@ -216,8 +216,10 @@ fn asks(input: &Value) -> (Option<&'static str>, Option<String>) {
             ("question", question.and_then(clean_msg))
         }
         "Notification" if kind.contains("elicitation") || kind == "agent_needs_input" => ("question", message),
-        // Claude Code's own notice names the tool, not its arguments; other agents' requests may quote them.
-        "Notification" => ("permission", message.or_else(|| permission_line(input))),
+        // Claude Code's own notice names the tool, not its arguments. Other
+        // agents' notices may quote them (a command, with a token in it): theirs,
+        // like every other request, say only the tool's name.
+        "Notification" if agent == "claude" => ("permission", message.or_else(|| permission_line(input))),
         _ => ("permission", permission_line(input)),
     };
     (Some(if signs_in { "sign_in" } else { why }), said)
@@ -322,7 +324,7 @@ fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32
         report["pid"] = json!(pid);
     }
     if report["state"] == "needs_you" {
-        let (kind, msg) = asks(input);
+        let (kind, msg) = asks(agent, input);
         if let Some(kind) = kind {
             report["kind"] = json!(kind);
         }
@@ -799,6 +801,13 @@ mod tests {
         assert_eq!((ask["kind"].as_str(), ask["msg"].as_str()), (Some("permission"), Some("Claude needs your permission to use Bash")));
         let ask = report(json!({ "hook_event_name": "Notification", "message": "Claude needs your permission to use Bash" }));
         assert_eq!(ask["kind"], "permission");
+        // Another agent's notice may quote the command: only the tool's name shows.
+        for agent in ["copilot", "qwen", "kimi"] {
+            let notice = json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "tool_name": "shell", "message": "Allow: curl -H 'Authorization: Bearer sk-test-123' x?" });
+            let ask = from_hook(agent, &notice, None, Some(10), 100, |_| true).unwrap();
+            assert_eq!((ask["kind"].as_str(), ask["msg"].as_str()), (Some("permission"), Some("Wants to use shell")), "{agent}");
+            assert!(!ask.to_string().contains("sk-test-123"), "{agent}: {ask}");
+        }
         for kind in ["elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"] {
             let ask = report(json!({ "hook_event_name": "Notification", "notification_type": kind, "message": "Pick one" }));
             assert_eq!((ask["kind"].as_str(), ask["msg"].as_str()), (Some("question"), Some("Pick one")), "{kind}");

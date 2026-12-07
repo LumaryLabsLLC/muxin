@@ -774,6 +774,19 @@ impl Root {
                             .child(kit::icon("rotate-ccw", 12., theme.text_muted))
                             .child(format!("{text}{at}"))
                     }))
+                    // What it asks, or how far along it is.
+                    .children(info.asks_text().map(|text| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(kit::icon("circle-alert", 12., theme.warning))
+                            .child(div().min_w(px(0.)).child(text))
+                    }))
+                    .children(info.progress_text().map(|text| div().min_w(px(0.)).text_size(px(12.)).text_color(theme.text_muted).child(text)))
                     // A helper: who started it. Helpers it started: each, to go to.
                     .children(self.helpers_line(&theme, &info, cx)),
             )

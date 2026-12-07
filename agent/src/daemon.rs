@@ -584,7 +584,7 @@ fn pump(state: &State, s: &Session, mut reader: Box<dyn Read + Send>, generation
         }
         // The program said what it's doing (the last word counts).
         if let Some(asked) = said.last() {
-            crate::states::from_escape(&s.name, *asked);
+            crate::states::from_escape(&s.name, asked);
         }
     }
 

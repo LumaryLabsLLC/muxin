@@ -939,12 +939,20 @@ fn restore(state: &Arc<State>, resume: bool, conversation: impl Fn(&str, &str) -
 const TYPING_QUIET_SECS: i64 = 3;
 const DRAFT_HOLD_SECS: i64 = 60;
 
+/// The start of a bracketed paste: what follows is pasted, new lines and all.
+const PASTE: &[u8] = b"\x1b[200~";
+
 /// A person's `typed` state after they typed `bytes` at `now`: Enter, Ctrl-C
 /// or a lone Esc sends or drops what they typed; keys that write nothing (an
-/// arrow, a function key) start no draft.
+/// arrow, a function key) start no draft. A paste is a draft, its new lines
+/// too: it waits for the Enter after it.
 fn after_keys((_, draft): (i64, bool), bytes: &[u8], now: i64) -> (i64, bool) {
+    if bytes.starts_with(PASTE) {
+        return (now, true);
+    }
     let ends = bytes.iter().any(|b| matches!(b, b'\r' | 3)) || bytes == [0x1b];
-    let writes = bytes.first() != Some(&0x1b) && bytes.iter().any(|b| b.is_ascii_graphic() || *b == b' ');
+    // A letter in any script writes too: UTF-8 is all bytes from 0x80 (an accent, an input method's text).
+    let writes = bytes.first() != Some(&0x1b) && bytes.iter().any(|b| b.is_ascii_graphic() || *b == b' ' || *b >= 0x80);
     (now, !ends && (draft || writes))
 }
 
@@ -1220,6 +1228,13 @@ mod tests {
         assert!(!typing(after_keys(draft, b"\x1b", 110), 113), "Esc drops it");
         assert!(!typing(after_keys((0, false), b"\x1b[A", 100), 103), "an arrow starts none");
         assert!(after_keys(after_keys((0, false), b"a", 100), b"\x1b[D", 101).1, "an arrow keeps one");
+        // Not only ASCII: an accent, an input method's text.
+        assert!(typing(after_keys((0, false), "é".as_bytes(), 100), 150), "an accented letter");
+        assert!(typing(after_keys((0, false), "你好".as_bytes(), 100), 150), "Pinyin's text");
+        // A paste waits for its Enter, new lines and all.
+        let pasted = after_keys((0, false), b"\x1b[200~line one\rline two\x1b[201~", 100);
+        assert!(typing(pasted, 150), "a paste");
+        assert!(!typing(after_keys(pasted, b"\r", 110), 113), "its Enter sends it");
     }
 
     #[cfg(unix)]

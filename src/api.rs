@@ -2999,6 +2999,9 @@ fn session_error(message: String) -> ApiError {
         "not_found"
     } else if m.contains("unreachable") || m.contains("timed out") || m.contains("connection refused") || m.contains("no route to host") {
         "unreachable"
+    } else if m.contains("someone is typing") {
+        // A person is typing in it (session_send): wait and try again.
+        "busy"
     } else if m.contains("isn't a session id") || m.contains("unknown agent") || m.contains("isn't a folder") || m.contains("isn't a session action") || m.contains("is a shell") {
         "invalid"
     } else {
@@ -3253,7 +3256,7 @@ pub async fn session_send(engine: &Arc<Engine>, req: SessionSendRequest) -> ApiR
     if s.status != "running" {
         return Err(ApiError::invalid(format!("{} has exited.", s.id)).with_hint("Restart it with session_restart (`muxin session restart`)."));
     }
-    engine.control_session(&s.id, Control::Send { text: &req.text, enter: req.enter }).await.map_err(session_error)?;
+    engine.control_session(&s.id, Control::SendUnlessTyping { text: &req.text, enter: req.enter }).await.map_err(session_error)?;
     Ok(SessionDoneOut { session_id: s.id, done: "sent".into() })
 }
 

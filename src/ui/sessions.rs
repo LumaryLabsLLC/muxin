@@ -2017,14 +2017,16 @@ impl Root {
     }
 
     /// Gives a machine this computer's ssh key: a terminal here with
-    /// `ssh-copy-id` typed in (making a key first if there's none), for the
-    /// user to run and type their password for that machine once.
+    /// `ssh-copy-id` typed in (making a key first if there's none), or on a
+    /// Windows PC its PowerShell way, for the user to run and type their
+    /// password for that machine once.
     pub(super) fn setup_ssh_access(&mut self, machine_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((spec, probe)) = self.engine.machine(machine_id) else { return };
         // The account to sign in as, so ssh-copy-id doesn't guess another one.
         let user = crate::probe::ssh_user(&spec, probe.as_ref());
+        let windows = crate::probe::is_windows(&spec, probe.as_ref());
         let Some(local) = self.snapshot.machines.iter().find(|m| m.local).map(|m| m.id.clone()) else {
-            let cmd = crate::probe::copy_id_command(&spec, user.as_deref(), None);
+            let cmd = crate::probe::key_setup_command(&spec, probe.as_ref(), user.as_deref(), None);
             cx.write_to_clipboard(ClipboardItem::new_string(cmd));
             self.notify_user("Copied. Run it in Terminal, then check again.", false, cx);
             return;
@@ -2035,12 +2037,10 @@ impl Root {
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let key = job.await.ok().flatten();
+            let command = |key: &str| crate::probe::key_setup_command(&spec, probe.as_ref(), user.as_deref(), Some(key));
             let typed = match key {
-                Some(k) => crate::probe::copy_id_command(&spec, user.as_deref(), Some(&k)),
-                None => format!(
-                    "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' && {}",
-                    crate::probe::copy_id_command(&spec, user.as_deref(), Some("~/.ssh/id_ed25519.pub"))
-                ),
+                Some(k) => command(&k),
+                None => format!("ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' && {}", command("~/.ssh/id_ed25519.pub")),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let req = StartSession {
@@ -2051,9 +2051,10 @@ impl Root {
                     typed: Some(typed),
                     ..Default::default()
                 };
-                let then = match &user {
-                    Some(u) => format!("Press Enter and type your password for {u} on {}, then check again.", spec.name),
-                    None => format!("Press Enter and type your password for {}, then check again.", spec.name),
+                let then = match (&user, windows) {
+                    (Some(u), true) => format!("Press Enter and type the Windows password for {u} on {} (with a Microsoft account, its password, not the PIN), then check again.", spec.name),
+                    (Some(u), false) => format!("Press Enter and type your password for {u} on {}, then check again.", spec.name),
+                    (None, _) => format!("Press Enter and type your password for {}, then check again.", spec.name),
                 };
                 this.start_session_then(req, Some(then), window, cx);
             });

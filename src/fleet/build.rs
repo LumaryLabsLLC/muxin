@@ -728,7 +728,7 @@ pub fn explain_unreachable(spec: &MachineSpec, p: &ProbeResult, retrying: bool, 
                     Some(u) => format!("Set up access once with your password for {u} there."),
                     None => "Set up access once with your password there.".to_string(),
                 },
-                Some(crate::probe::copy_id_command(spec, user.as_deref(), Some(&key))),
+                Some(crate::probe::key_setup_command(spec, Some(p), user.as_deref(), Some(&key))),
             )
         }
         "unknown-host" => (format!("Can't find {name}"), format!("Check \"{host}\", or join its network or VPN."), None),
@@ -2000,6 +2000,23 @@ mod tests {
         let hint = u.hint.unwrap();
         assert!(hint.starts_with("ssh-copy-id -i "), "{hint}");
         assert!(hint.ends_with(" adib@Hub.local"), "{hint}");
+    }
+
+    /// A Windows PC never reached yet says so as it turns ssh away: its hint
+    /// gives the key through PowerShell, where ssh-copy-id can't.
+    #[test]
+    fn a_windows_pcs_hint_works_there() {
+        let inv = inventory("[[machine]]\nname = \"EVO-T2S\"\nhost = \"Adib@EVO-T2S.local\"\n");
+        let p = ProbeResult {
+            ok: false,
+            error: Some("Adib@evo-t2s.local: Permission denied (publickey,password,keyboard-interactive).".into()),
+            ssh_server: Some("OpenSSH_for_Windows_9.5".into()),
+            ..Default::default()
+        };
+        let u = explain_unreachable(&inv.machines[0], &p, true, None, None);
+        assert_eq!(u.kind, "auth");
+        let hint = u.hint.unwrap();
+        assert!(hint.starts_with("cat ") && hint.contains(" | ssh Adib@EVO-T2S.local powershell -NoProfile -NonInteractive -EncodedCommand "), "{hint}");
     }
 
     #[test]

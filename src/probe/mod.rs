@@ -101,6 +101,10 @@ pub struct ProbeResult {
     /// passphrase, and no ssh agent ssh can reach holds it.
     #[serde(default)]
     pub locked_key: Option<String>,
+    /// Its ssh server's software as it names itself ("OpenSSH_for_Windows_9.5"),
+    /// from a sign-in that failed: how a Windows PC never reached yet tells.
+    #[serde(default)]
+    pub ssh_server: Option<String>,
     /// It's asleep (its agent said so, or the check found it in a dark wake:
     /// awake for a moment, its display off). Not `ok`: Muxin leaves it alone.
     #[serde(default)]
@@ -260,7 +264,12 @@ pub async fn probe(spec: &MachineSpec, remembered: Option<Shell>) -> ProbeResult
     // ssh's route and sign-in only matter where ssh runs (not an iPad).
     if spec.is_checkable() && !spec.is_local() && !cfg!(target_os = "ios") {
         r.route = ssh_route(spec).await;
-        r.locked_key = locked_key(spec, &r).await;
+        let log = sign_in_log(spec, &r).await;
+        r.ssh_server = log.as_deref().and_then(server_software);
+        r.locked_key = match log.as_deref() {
+            Some(log) => locked_key(log).await,
+            None => None,
+        };
         // A machine that accepted the key has the account, too.
         if r.locked_key.is_none() {
             r.refused_user = refused_user(spec, &r).await;
@@ -269,10 +278,9 @@ pub async fn probe(spec: &MachineSpec, remembered: Option<Shell>) -> ProbeResult
     r
 }
 
-/// The key a machine already has but ssh couldn't use, when it has a
-/// passphrase: ssh in BatchMode can only use one through an agent, and says
-/// just "Permission denied" without one. Asked once, after that failure.
-async fn locked_key(spec: &MachineSpec, r: &ProbeResult) -> Option<String> {
+/// What `ssh -v` says signing in to a machine that turned ssh away: asked
+/// once, after that failure, for the key it accepted and its server's name.
+async fn sign_in_log(spec: &MachineSpec, r: &ProbeResult) -> Option<String> {
     if crate::fleet::build::unreachable_kind(r.error.as_deref()?) != "auth" {
         return None;
     }
@@ -281,8 +289,30 @@ async fn locked_key(spec: &MachineSpec, r: &ProbeResult) -> Option<String> {
     cmd.args(["-v", "-o", "ControlPath=none"]).args(ssh_args(spec)).arg("true");
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
-    let key = accepted_key(&String::from_utf8_lossy(&out.stderr))?;
+    Some(String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The key a machine already has but ssh couldn't use, when it has a
+/// passphrase: ssh in BatchMode can only use one through an agent, and says
+/// just "Permission denied" without one.
+async fn locked_key(log: &str) -> Option<String> {
+    let key = accepted_key(log)?;
     has_passphrase(&key).await.then_some(key)
+}
+
+/// The server's software from `ssh -v`'s "Remote protocol version 2.0, remote
+/// software version OpenSSH_for_Windows_9.5": the last one said, the
+/// machine's own behind any jump host.
+fn server_software(log: &str) -> Option<String> {
+    log.lines().filter_map(|l| l.split_once("remote software version ").map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty()).last()
+}
+
+/// Whether a machine runs Windows, as far as is known: its last check that
+/// got in, its settings, or the name its ssh server gave when it turned ssh away.
+pub fn is_windows(spec: &MachineSpec, p: Option<&ProbeResult>) -> bool {
+    p.and_then(|p| p.os.as_deref()).is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+        || spec.platform.as_deref().is_some_and(|pl| pl.to_ascii_lowercase().starts_with("windows"))
+        || p.and_then(|p| p.ssh_server.as_deref()).is_some_and(|s| s.contains("Windows"))
 }
 
 /// The key `ssh -v` last saw a server accept, from a line like "debug1: Server
@@ -359,14 +389,65 @@ fn signed_in_as(error: &str) -> Option<String> {
 /// `user` when the host names no one: ssh-copy-id alone guesses this
 /// computer's login name, which may not be an account there.
 pub fn copy_id_command(spec: &MachineSpec, user: Option<&str>, key: Option<&str>) -> String {
-    let host = spec.host.trim();
     let key = key.map(|k| format!(" -i {k}")).unwrap_or_default();
     let port = spec.port.map(|p| format!(" -p {p}")).unwrap_or_default();
-    let target = match user.filter(|u| !u.is_empty()) {
+    format!("ssh-copy-id{key}{port} {}", ssh_target(spec, user))
+}
+
+/// The same for a Windows PC, where ssh-copy-id can't work: it runs sh there,
+/// which Windows doesn't have, and an administrator's keys aren't read from
+/// the file it writes. The key goes over stdin to PowerShell, which puts it
+/// where WINDOWS_KEYS says. ssh asks for the password on the terminal.
+pub fn windows_copy_id_command(spec: &MachineSpec, user: Option<&str>, key: Option<&str>) -> String {
+    let key = key.map(str::to_string).or_else(default_ssh_key).unwrap_or_else(|| "~/.ssh/id_ed25519.pub".into());
+    let port = spec.port.map(|p| format!(" -p {p}")).unwrap_or_default();
+    format!("cat {key} | ssh{port} {} {}", ssh_target(spec, user), encoded_powershell(&windows_take_key()))
+}
+
+/// The command for a machine: Windows' or ssh-copy-id.
+pub fn key_setup_command(spec: &MachineSpec, p: Option<&ProbeResult>, user: Option<&str>, key: Option<&str>) -> String {
+    if is_windows(spec, p) { windows_copy_id_command(spec, user, key) } else { copy_id_command(spec, user, key) }
+}
+
+/// Who ssh signs in as at a machine: its host, with `user` when it names no one.
+fn ssh_target(spec: &MachineSpec, user: Option<&str>) -> String {
+    let host = spec.host.trim();
+    match user.filter(|u| !u.is_empty()) {
         Some(u) if !host.contains('@') => format!("{u}@{host}"),
         _ => host.to_string(),
-    };
-    format!("ssh-copy-id{key}{port} {target}")
+    }
+}
+
+/// Where a Windows account's keys go, in `$f`: an administrator's (`$admin`)
+/// in C:\ProgramData\ssh\administrators_authorized_keys, readable only by
+/// Administrators and SYSTEM, as Windows' OpenSSH reads them; anyone else's
+/// in their own .ssh\authorized_keys.
+pub(crate) const WINDOWS_KEYS: &str = "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
+     if ($admin) { $f = Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys' } else { $d = Join-Path $env:USERPROFILE '.ssh'; New-Item -ItemType Directory -Force $d | Out-Null; $f = Join-Path $d 'authorized_keys' }\n";
+
+/// Takes the public key on stdin's first line (only that line is read:
+/// Windows' OpenSSH doesn't always pass on the end of stdin) and adds it
+/// where WINDOWS_KEYS says, unless it's there. Written whole, line by line,
+/// and Administrators and SYSTEM by their SIDs, as `fleet::ssh::authorize` does.
+fn windows_take_key() -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n\
+         $line = (New-Object IO.StreamReader -ArgumentList ([Console]::OpenStandardInput())).ReadLine()\n\
+         if (-not $line) {{ throw 'No key came in: check the key file.' }}\n\
+         $line = $line.Trim()\n{WINDOWS_KEYS}\
+         $key = ($line -split ' ')[0..1] -join ' '\n\
+         $have = @(if (Test-Path $f) {{ Get-Content $f }})\n\
+         if (-not ($have | Where-Object {{ $_.StartsWith($key) }})) {{ Set-Content -Path $f -Value ($have + $line) -Encoding ascii }}\n\
+         if ($admin) {{ icacls $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; if ($LASTEXITCODE -ne 0) {{ throw \"icacls couldn't limit $f to Administrators and SYSTEM\" }} }}\n\
+         \"Your key is in $f. Check again in Muxin.\"\n"
+    )
+}
+
+/// A PowerShell script as one command line, whatever shell sshd starts.
+fn encoded_powershell(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!("powershell -NoProfile -NonInteractive -EncodedCommand {}", base64::engine::general_purpose::STANDARD.encode(utf16))
 }
 
 /// Whether the machine closes the connection for ssh's account before it
@@ -1079,6 +1160,44 @@ r1.listener=
         assert_eq!(copy_id_command(c, Some("adib"), Some("~/.ssh/id_ed25519.pub")), "ssh-copy-id -i ~/.ssh/id_ed25519.pub adib@c.local");
         assert_eq!(copy_id_command(a, Some("adib"), None), "ssh-copy-id ahanna@a.local");
         assert_eq!(copy_id_command(c, None, None), "ssh-copy-id c.local");
+    }
+
+    /// A Windows PC gets its key through PowerShell: ssh-copy-id runs sh there,
+    /// and writes where an administrator's keys aren't read from.
+    #[test]
+    fn gives_a_windows_pc_its_key_through_powershell() {
+        use base64::Engine as _;
+        let inv = crate::config::Inventory::parse("[[machine]]\nname = \"PC\"\nhost = \"pc.local\"\nport = 2222\n").unwrap();
+        let pc = &inv.machines[0];
+        let turned_away = ProbeResult { ssh_server: Some("OpenSSH_for_Windows_9.5".into()), ..Default::default() };
+        assert!(is_windows(pc, Some(&turned_away)));
+        assert!(is_windows(pc, Some(&ProbeResult { os: Some("windows".into()), ..Default::default() })));
+        assert!(!is_windows(pc, Some(&ProbeResult { ssh_server: Some("OpenSSH_10.0p2 Debian-7".into()), ..Default::default() })));
+        assert!(!is_windows(pc, None));
+
+        let cmd = key_setup_command(pc, Some(&turned_away), Some("Adib"), Some("~/.ssh/id_ed25519.pub"));
+        let prefix = "cat ~/.ssh/id_ed25519.pub | ssh -p 2222 Adib@pc.local powershell -NoProfile -NonInteractive -EncodedCommand ";
+        assert!(cmd.starts_with(prefix), "{cmd}");
+        let utf16 = base64::engine::general_purpose::STANDARD.decode(&cmd[prefix.len()..]).unwrap();
+        let script = String::from_utf16(&utf16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
+        // One line of stdin, not to its end, and where an administrator's keys go.
+        assert!(script.contains("OpenStandardInput())).ReadLine()"), "{script}");
+        assert!(script.contains("'ssh\\administrators_authorized_keys'") && script.contains("icacls $f /inheritance:r"), "{script}");
+        assert!(!script.contains("ReadToEnd"));
+        // Not Windows: ssh-copy-id as before.
+        assert_eq!(key_setup_command(pc, None, Some("adib"), Some("~/.ssh/id_ed25519.pub")), "ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 2222 adib@pc.local");
+    }
+
+    /// What ssh 10.5 -v says signing in to Windows' OpenSSH, behind a jump host.
+    #[test]
+    fn reads_the_ssh_servers_name() {
+        let log = "debug1: Remote protocol version 2.0, remote software version OpenSSH_10.0p2 Debian-7+deb13u4\n\
+            debug1: Authenticated to bastion ([10.0.0.1]:22) using \"publickey\".\n\
+            debug1: Remote protocol version 2.0, remote software version OpenSSH_for_Windows_9.5\n\
+            debug1: compat_banner: match: OpenSSH_for_Windows_9.5 pat OpenSSH* compat 0x04000000\n\
+            Adib@evo-t2s.local: Permission denied (publickey,password,keyboard-interactive).\n";
+        assert_eq!(server_software(log).as_deref(), Some("OpenSSH_for_Windows_9.5"));
+        assert_eq!(server_software("ssh: connect to host pc.local port 22: Connection refused\n"), None);
     }
 
     #[test]

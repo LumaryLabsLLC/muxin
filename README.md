@@ -729,7 +729,7 @@ muxin schedule log beelink s-ab12cd
 
 ## Windows
 
-**Windows machines** are managed like the others, over OpenSSH (Settings › System › Optional features › OpenSSH Server, with its service started: `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service sshd -StartupType Automatic; Start-Service sshd` in PowerShell as administrator does both; then key-based login; an administrator account for services and runners). Muxin installs its agent in `%USERPROFILE%\.muxen\bin` and works with PowerShell or cmd as sshd's shell:
+**Windows machines** are managed like the others, over OpenSSH (Settings › System › Optional features › OpenSSH Server, with its service started and let in on Public networks too, which is where Windows files a new Wi-Fi and Tailscale: `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service sshd -StartupType Automatic; Start-Service sshd; Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -Profile Any -RemoteAddress 'LocalSubnet', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'` in PowerShell as administrator does all three, letting ssh in from the local network and the tailnet only; then key-based login; an administrator account for services and runners). Muxin installs its agent in `%USERPROFILE%\.muxen\bin` and works with PowerShell or cmd as sshd's shell:
 
 - **Sessions** keep running after Muxin closes (ConPTY, in the agent's session server).
 - **Desktop and clipboard:** the screen, mouse and keyboard of the account Muxin connects as, while it's signed in; Muxin starts its helper in its session through a one-off scheduled task (no window flashes). With nobody signed in, use **Open with Remote Desktop** (see Desktop above).

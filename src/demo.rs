@@ -409,6 +409,7 @@ impl World {
             kvm: hw.id == "beacon",
             refused_user: None,
             locked_key: None,
+            ssh_server: None,
             asleep: false,
             wake_notice: None,
             lid_closed: false,

@@ -287,7 +287,7 @@ impl Render for AddMachineDialog {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick(host.clone(), name.clone(), cx);
                             if !ssh && windows {
-                                this.note = Some(format!("Turn on OpenSSH Server on {name}: run this in PowerShell as administrator there."));
+                                this.note = Some(format!("Turn on OpenSSH Server on {name} and let it in from this network: run this in PowerShell as administrator there."));
                                 this.note_copy = Some(crate::fleet::discover::OPENSSH_ON);
                             } else if !ssh {
                                 this.note = Some(format!("Turn on Remote Login on {name}: Settings › General › Sharing."));

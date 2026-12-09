@@ -565,10 +565,10 @@ fn deauthorize_sh(key: &str) -> String {
     format!("f=\"$HOME/.ssh/authorized_keys\"; [ -f \"$f\" ] || exit 0; grep -vF {q} \"$f\" > \"$f.muxin\" || true; cat \"$f.muxin\" > \"$f\"; rm -f \"$f.muxin\"")
 }
 
-/// Administrators sign in with C:\ProgramData\ssh\administrators_authorized_keys,
-/// readable only by Administrators and SYSTEM; other accounts with their own.
-const WINDOWS_KEYS: &str = "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
-     if ($admin) { $f = Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys' } else { $d = Join-Path $env:USERPROFILE '.ssh'; New-Item -ItemType Directory -Force $d | Out-Null; $f = Join-Path $d 'authorized_keys' }\n";
+// Administrators sign in with C:\ProgramData\ssh\administrators_authorized_keys,
+// readable only by Administrators and SYSTEM; other accounts with their own.
+// Shared with the command that sets up a Windows PC from a terminal.
+use crate::probe::WINDOWS_KEYS;
 
 // The file is written whole, line by line: appending would join the key to a
 // last line without a newline. Administrators and SYSTEM by their SIDs, which

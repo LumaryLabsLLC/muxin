@@ -15,8 +15,11 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
 
 /// The PowerShell that turns on a Windows PC's OpenSSH Server, now and at
-/// every start (installing it leaves the service off).
-pub const OPENSSH_ON: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service sshd -StartupType Automatic; Start-Service sshd";
+/// every start (installing it leaves the service off), and lets it in from
+/// this network and the tailnet whatever Windows calls them: its firewall
+/// rule is for Private networks only, and Windows files a new Wi-Fi, and
+/// Tailscale, under Public. The same addresses as the agent's own rule.
+pub const OPENSSH_ON: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service sshd -StartupType Automatic; Start-Service sshd; Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -Profile Any -RemoteAddress 'LocalSubnet', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

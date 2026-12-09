@@ -683,7 +683,9 @@ impl Client {
     /// per person) and downgrades the others to "READ". When it can't tell, the
     /// answer is no.
     async fn confirm_writers(&self, full_name: &str, said: impl Iterator<Item = &mut Said>) {
-        static KNOWN: std::sync::Mutex<Option<HashMap<(String, String), (std::time::Instant, bool)>>> = std::sync::Mutex::new(None);
+        /// (repository, login) -> when asked, whether they can write.
+        type Writers = HashMap<(String, String), (std::time::Instant, bool)>;
+        static KNOWN: std::sync::Mutex<Option<Writers>> = std::sync::Mutex::new(None);
         const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
         let mut asked: Vec<String> = Vec::new();
         let mut doubtful: Vec<&mut Said> = said.filter(|s| matches!(s.association.as_str(), "MEMBER" | "COLLABORATOR")).collect();

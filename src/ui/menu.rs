@@ -683,13 +683,18 @@ impl Root {
                     items.push(Item::Separator);
                     items.push(Item::Submenu { label: "Resolution".into(), value, glyph: Glyph::Icon("monitor"), items: sizes });
                 }
-                if [1., 2.].iter().all(|s| d.scales.iter().any(|x| (x - s).abs() < 0.01)) {
+                let scales = d.scale_choices();
+                if !scales.is_empty() {
                     items.push(Item::Separator);
                     items.push(Item::Note("Scale".into()));
-                    for (scale, label) in [(1., "100%"), (2., "200% (twice as big, as sharp)")] {
+                    for scale in scales {
                         let glyph = if (d.scale - scale).abs() < 0.01 { Glyph::Selected } else { Glyph::None };
                         let action = Action::SetDisplay(machine.clone(), display.clone(), None, Some(scale));
-                        items.push(Item::Action { label: label.into(), glyph, action, danger: false });
+                        let label = match d.scale_label(scale) {
+                            (percent, "") => percent,
+                            (percent, note) => format!("{percent} ({})", note.to_lowercase()),
+                        };
+                        items.push(Item::Action { label, glyph, action, danger: false });
                     }
                 }
                 if d.fit {

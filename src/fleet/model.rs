@@ -342,6 +342,10 @@ pub struct DisplayInfo {
     /// The scales it can be set to (empty: it can't be).
     #[serde(default)]
     pub scales: Vec<f64>,
+    /// The scale its machine's own settings recommend for it (Windows); 0
+    /// when it doesn't say.
+    #[serde(default)]
+    pub recommended_scale: f64,
     /// A virtual monitor standing in for one of a Mac's screens while that
     /// screen is fitted to a view (see Engine::fit_display): the screen
     /// (`mirrors`, its id) shows what this one does, at this one's size.
@@ -361,6 +365,32 @@ impl DisplayInfo {
     /// screen that's fitted, which is that screen to whoever looks at it).
     pub fn is_added(&self) -> bool {
         self.is_virtual && !self.fit
+    }
+
+    /// The scales to offer for it, smallest first: of the ones it can be set
+    /// to, 100%, 200% and the one its machine recommends, and the one it's
+    /// at whatever it is. Empty when that's one: nothing to pick.
+    pub fn scale_choices(&self) -> Vec<f64> {
+        let offered = |s: f64| self.scales.iter().any(|x| (x - s).abs() < 0.01);
+        let mut out: Vec<f64> = [1., 2., self.recommended_scale].into_iter().filter(|&s| s > 0. && offered(s)).collect();
+        if self.scale > 0. {
+            out.push(self.scale);
+        }
+        out.sort_by(f64::total_cmp);
+        out.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        if out.len() > 1 { out } else { Vec::new() }
+    }
+
+    /// What a scale is called in a menu ("150%"), and what's said beside it.
+    pub fn scale_label(&self, scale: f64) -> (String, &'static str) {
+        let note = if self.recommended_scale > 0. && (scale - self.recommended_scale).abs() < 0.01 {
+            "Recommended"
+        } else if (scale - 2.).abs() < 0.01 {
+            "Twice as big, as sharp"
+        } else {
+            ""
+        };
+        (format!("{}%", (scale * 100.).round()), note)
     }
 }
 

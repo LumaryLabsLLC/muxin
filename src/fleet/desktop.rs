@@ -422,6 +422,7 @@ fn demo_displays(machine_id: &str) -> Vec<DisplayInfo> {
         before: None,
         scale: 1.,
         scales: Vec::new(),
+        recommended_scale: 0.,
         fit: false,
         mirrors: None,
     };

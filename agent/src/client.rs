@@ -96,7 +96,9 @@ pub fn handle(req: &Value) -> Value {
         #[cfg(windows)]
         "displays" => windows_displays(),
         #[cfg(windows)]
-        "display_create" | "display_remove" | "display_rename" | "display_set" | "display_fit" => json!({ "ok": false, "error": "Muxen can't add or change monitors on Windows yet." }),
+        "display_set" => windows_display_set(&req),
+        #[cfg(windows)]
+        "display_create" | "display_remove" | "display_rename" | "display_fit" => json!({ "ok": false, "error": "Muxin can't add, rename or fit monitors on Windows yet." }),
         // Apps' windows, to show one on its own (`window:<id>` as a display).
         #[cfg(windows)]
         "windows" => match crate::win_screen::in_desktop_session() {
@@ -147,6 +149,25 @@ fn windows_displays() -> Value {
         return crate::win_screen::displays();
     }
     in_desktop(&["displays"], "Windows didn't list its monitors.")
+}
+
+/// `{"op": "display_set", "display", "width"?, "height"?, "scale"?}` on
+/// Windows: a monitor's size, and its scale, in the signed-in desktop
+/// session (whose monitors and scale they are).
+#[cfg(windows)]
+fn windows_display_set(req: &Value) -> Value {
+    let id = req["display"].as_str().unwrap_or("");
+    let size = req["width"].as_u64().zip(req["height"].as_u64()).map(|(w, h)| (w as u32, h as u32));
+    let scale = req["scale"].as_f64();
+    if id.is_empty() || id == "all" || (size.is_none() && scale.is_none()) {
+        return json!({ "ok": false, "error": "Which monitor, and what size or scale?" });
+    }
+    if crate::win_screen::in_desktop_session() {
+        return crate::win_screen::display_set(id, size, scale);
+    }
+    let (w, h) = size.map_or(("-".to_string(), "-".to_string()), |(w, h)| (w.to_string(), h.to_string()));
+    let scale = scale.map_or("-".to_string(), |s| s.to_string());
+    in_desktop(&["display-set", id, &w, &h, &scale], "Windows didn't change the monitor.")
 }
 
 /// What `muxen-agent <args>` prints, run in the signed-in desktop session.

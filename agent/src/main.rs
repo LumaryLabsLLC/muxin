@@ -30,6 +30,7 @@ mod hooks;
 mod desktop;
 #[cfg(unix)]
 mod displays;
+mod monitors;
 mod logs;
 mod ports;
 mod power;
@@ -92,6 +93,8 @@ fn main() {
             println!("{}", desktop::windows());
             0
         }
+        #[cfg(windows)]
+        Some("display-set") => win_screen::run_display_set(&args[1..]),
         #[cfg(windows)]
         Some("gui-serve") => win_screen::gui_serve(),
         #[cfg(target_os = "macos")]

@@ -1180,7 +1180,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "desktop_set_display",
-            "description": "Change a monitor's resolution (one of its `modes` from desktop_displays) or how much the desktop scales things up on it (`scales`; 2: twice as big and as sharp, like a Retina screen; on Linux X11 one scale applies to every monitor). A 4K monitor at scale 2 reads like 1080p but stays sharp. Changes the user's real desktop: only when asked.",
+            "description": "Change a monitor's resolution (one of its `modes` from desktop_displays) or how much the desktop scales things up on it (`scales`; 2: twice as big and as sharp, like a Retina screen; on Linux X11 one scale applies to every monitor; on Windows the steps its Display settings have, such as 1.25, with the one Windows recommends as `recommended_scale`). Linux, Macs and Windows. A 4K monitor at scale 2 reads like 1080p but stays sharp. Changes the user's real desktop: only when asked.",
             "inputSchema": schema(json!({
                 "machine_id": { "type": "string", "description": MACHINE_ID },
                 "display": { "type": "string", "description": DISPLAY_ID },

@@ -3666,7 +3666,8 @@ impl Root {
         let machine = self.snapshot.machines.iter().find(|m| m.id == id);
         let shown = view.read(cx).display().map(str::to_string);
         let virtual_shown = shown.clone().filter(|d| machine.is_some_and(|m| m.displays.iter().any(|x| &x.id == d && x.is_added())));
-        let can_add = machine.is_some() && !self.snapshot.demo;
+        // Virtual monitors: Linux and Macs (Windows needs a display driver).
+        let can_add = machine.is_some_and(|m| !m.platform.starts_with("windows")) && !self.snapshot.demo;
         // Words and icons, or just the icons when the bar is narrow (their
         // words on hover).
         let narrow = view.read(cx).narrow();

@@ -24,6 +24,7 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 
+use crate::monitors::biggest_first;
 use serde_json::{Value, json};
 
 use crate::{home_dir, now};
@@ -172,14 +173,6 @@ pub fn rename(req: &Value) -> Value {
     json!({ "ok": true })
 }
 
-/// A monitor's sizes, biggest first, each once. By area, then width, so
-/// repeats sit together even when another size has the same area (1600×900
-/// and 1200×1200 both have 1.44 million pixels).
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-fn biggest_first(sizes: &mut Vec<(u32, u32)>) {
-    sizes.sort_by_key(|&(w, h)| std::cmp::Reverse((w as u64 * h as u64, w, h)));
-    sizes.dedup();
-}
 
 /// The displays, from `muxen-agent displays` run where it can see them: in
 /// the desktop session (with its DISPLAY on Linux, through the background

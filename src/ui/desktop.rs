@@ -153,14 +153,9 @@ fn size_rows(d: &DisplayInfo) -> Vec<SizeRow> {
         .collect()
 }
 
-/// Whether a monitor's desktop can be shown at 100% and at 200%.
-fn offers_scales(d: &DisplayInfo) -> bool {
-    [1., 2.].iter().all(|s| d.scales.iter().any(|x| (x - s).abs() < 0.01))
-}
-
 /// Whether a monitor has anything to pick in its menu: another size, or a scale.
 fn has_monitor_menu(d: &DisplayInfo) -> bool {
-    size_choices(d).len() > 1 || offers_scales(d)
+    size_choices(d).len() > 1 || !d.scale_choices().is_empty()
 }
 
 /// How often a desktop that's showing asks its machine for its monitors.
@@ -1922,12 +1917,14 @@ impl DesktopView {
                 .collect();
             div().flex().flex_col().child(heading("Resolution")).children(lines)
         });
-        let scales = offers_scales(&shown).then(|| {
-            let lines: Vec<_> = [(1., "100%", ""), (2., "200%", "Twice as big, as sharp")]
+        let choices = shown.scale_choices();
+        let scales = (!choices.is_empty()).then(|| {
+            let lines: Vec<_> = choices
                 .into_iter()
-                .map(|(scale, label, note)| {
+                .map(|scale| {
                     let id = shown.id.clone();
-                    row(format!("monitor-scale-{label}").into(), label.into(), note.into(), (shown.scale - scale).abs() < 0.01).on_click(cx.listener(move |this, _, window, cx| {
+                    let (label, note) = shown.scale_label(scale);
+                    row(format!("monitor-scale-{label}").into(), label, note.into(), (shown.scale - scale).abs() < 0.01).on_click(cx.listener(move |this, _, window, cx| {
                         this.monitor_menu = None;
                         this.change_display(id.clone(), None, Some(scale), window, cx);
                     }))
@@ -2615,7 +2612,8 @@ pub fn toolbar_with_menu(view: &Entity<DesktopView>, extra: Vec<AnyElement>, men
         }))
     });
     // The monitor shown: its size (720p · 1080p · 1440p · 4K, the ones it
-    // has) and scale (100% · 200%), set on the machine.
+    // has) and scale (100% · 200%, and the ones it's at and is recommended),
+    // set on the machine.
     let screen = showing.as_deref().filter(|id| *id != "all").and_then(|id| displays.iter().find(|d| d.id == id));
     let chip = |id: String, label: String, on: bool, tip: SharedString| {
         div()
@@ -3048,6 +3046,30 @@ mod tests {
         // A scale to pick is a menu too.
         let scaled: DisplayInfo = serde_json::from_value(json!({ "id": "HDMI-A-0", "name": "HDMI", "width": 3840, "height": 2160, "scale": 2.0, "scales": [1.0, 2.0] })).unwrap();
         assert!(has_monitor_menu(&scaled));
+    }
+
+    #[test]
+    fn a_monitors_scales_are_100_and_200_and_the_ones_its_at_and_recommended() {
+        let scales = |d: &DisplayInfo| d.scale_choices().into_iter().map(|s| d.scale_label(s)).map(|(l, n)| if n.is_empty() { l } else { format!("{l} ({n})") }).collect::<Vec<_>>();
+        // A 4K monitor on Windows, at the 150% it recommends: every step Windows
+        // has would be eight lines; these four are the ones that matter.
+        let windows: DisplayInfo = serde_json::from_value(json!({ "id": "1", "name": "DISPLAY1 (main)", "width": 3840, "height": 2160, "modes": [[3840, 2160], [2560, 1440], [1920, 1080]], "scale": 1.5, "recommended_scale": 1.5, "scales": [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] })).unwrap();
+        assert_eq!(scales(&windows), ["100%", "150% (Recommended)", "200% (Twice as big, as sharp)"]);
+        assert!(has_monitor_menu(&windows));
+        // Set to 125% since: there too, so the menu shows where it is.
+        let at_125 = DisplayInfo { scale: 1.25, ..windows.clone() };
+        assert_eq!(scales(&at_125), ["100%", "125%", "150% (Recommended)", "200% (Twice as big, as sharp)"]);
+        // A 1080p one, 125% at most: 100% and the one it's at.
+        let small: DisplayInfo = serde_json::from_value(json!({ "id": "2", "name": "DISPLAY2", "width": 1920, "height": 1080, "scale": 1.25, "recommended_scale": 1.0, "scales": [1.0, 1.25] })).unwrap();
+        assert_eq!(scales(&small), ["100% (Recommended)", "125%"]);
+        // Linux and Macs as before: 100% and 200% when it has both.
+        let linux: DisplayInfo = serde_json::from_value(json!({ "id": "HDMI-A-0", "name": "HDMI", "width": 3840, "height": 2160, "scale": 1.0, "scales": [1.0, 1.25, 1.5, 2.0] })).unwrap();
+        assert_eq!(scales(&linux), ["100%", "200% (Twice as big, as sharp)"]);
+        // One scale only, or none known: nothing to pick.
+        let one: DisplayInfo = serde_json::from_value(json!({ "id": "1", "name": "One", "width": 1920, "height": 1080, "scale": 1.0, "scales": [1.0] })).unwrap();
+        assert!(scales(&one).is_empty());
+        let mac: DisplayInfo = serde_json::from_value(json!({ "id": "1", "name": "Built-in Retina Display", "width": 1728, "height": 1117, "scale": 2.0 })).unwrap();
+        assert!(scales(&mac).is_empty());
     }
 
     #[test]

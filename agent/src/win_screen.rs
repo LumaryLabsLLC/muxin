@@ -48,20 +48,203 @@ fn virtual_screen() -> RECT {
     }
 }
 
-/// `muxen-agent displays` on Windows: each monitor, and "all" when there are several.
+/// `muxen-agent displays` on Windows: each monitor, with the sizes it offers
+/// and its scales, and "all" when there are several.
 pub fn displays() -> Value {
     dpi_aware();
     let ms = monitors();
     let mut out: Vec<Value> = ms
         .iter()
         .enumerate()
-        .map(|(i, (name, r, primary))| json!({ "id": (i + 1).to_string(), "name": if *primary { format!("{name} (main)") } else { name.clone() }, "x": r.left, "y": r.top, "width": r.right - r.left, "height": r.bottom - r.top, "main": primary }))
+        .map(|(i, (name, r, primary))| {
+            let mut d = json!({ "id": (i + 1).to_string(), "name": if *primary { format!("{name} (main)") } else { name.clone() }, "x": r.left, "y": r.top, "width": r.right - r.left, "height": r.bottom - r.top, "main": primary });
+            let modes = monitor_modes(name);
+            if !modes.is_empty() {
+                d["modes"] = json!(modes);
+            }
+            if let Some((now, recommended, all)) = display_source(name).and_then(dpi_scale).and_then(|(min, cur, max)| crate::monitors::windows_scales(min, cur, max)) {
+                let scale = |percent: u32| percent as f64 / 100.;
+                d["scale"] = json!(scale(now));
+                d["recommended_scale"] = json!(scale(recommended));
+                d["scales"] = json!(all.into_iter().map(scale).collect::<Vec<_>>());
+            }
+            d
+        })
         .collect();
     if ms.len() > 1 {
         let v = virtual_screen();
         out.push(json!({ "id": "all", "name": "All screens", "x": v.left, "y": v.top, "width": v.right - v.left, "height": v.bottom - v.top, "main": false }));
     }
     json!({ "ok": true, "displays": out })
+}
+
+/// A monitor's GDI name ("DISPLAY1") as the display functions take it.
+fn device_name(device: &str) -> Vec<u16> {
+    format!(r"\\.\{device}").encode_utf16().chain([0]).collect()
+}
+
+/// A blank DEVMODEW for Windows to fill in.
+fn devmode() -> DEVMODEW {
+    DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() }
+}
+
+/// Each mode a monitor offers, in its orientation now, in full colour.
+fn monitor_mode_list(device: &str) -> Vec<DEVMODEW> {
+    let name = device_name(device);
+    let mut out = Vec::new();
+    let mut dm = devmode();
+    let mut i = 0;
+    while unsafe { EnumDisplaySettingsExW(name.as_ptr(), i, &mut dm, 0) } != 0 {
+        if dm.dmBitsPerPel >= 24 {
+            out.push(dm);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The sizes a monitor offers, biggest first.
+fn monitor_modes(device: &str) -> Vec<(u32, u32)> {
+    let mut sizes: Vec<(u32, u32)> = monitor_mode_list(device).iter().map(|m| (m.dmPelsWidth, m.dmPelsHeight)).collect();
+    crate::monitors::biggest_first(&mut sizes);
+    sizes
+}
+
+/// Puts a monitor at `w`×`h`, at the refresh rate it's at when that size
+/// has it (else the fastest), and keeps it like a choice in Display settings.
+fn set_monitor_size(device: &str, (w, h): (u32, u32)) -> Result<(), String> {
+    let name = device_name(device);
+    let mut current = devmode();
+    let rate = (unsafe { EnumDisplaySettingsExW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current, 0) } != 0).then_some(current.dmDisplayFrequency);
+    let rank = |m: &DEVMODEW| (Some(m.dmDisplayFrequency) == rate, m.dmBitsPerPel, m.dmDisplayFrequency);
+    let Some(mut mode) = monitor_mode_list(device).into_iter().filter(|m| (m.dmPelsWidth, m.dmPelsHeight) == (w, h)).max_by_key(rank) else {
+        return Err(format!("{w}×{h} isn't a size this monitor offers."));
+    };
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    match unsafe { ChangeDisplaySettingsExW(name.as_ptr(), &mode, std::ptr::null_mut(), CDS_UPDATEREGISTRY, std::ptr::null()) } {
+        DISP_CHANGE_SUCCESSFUL => Ok(()),
+        DISP_CHANGE_RESTART => Err("Windows switches the monitor to that size after a restart.".into()),
+        DISP_CHANGE_BADMODE => Err(format!("{w}×{h} isn't a size this monitor offers.")),
+        code => Err(format!("Windows didn't switch the monitor (error {code}).")),
+    }
+}
+
+/// A monitor in Windows' display configuration, by its GDI name: its
+/// adapter and source, which its scale is asked for and set by.
+fn display_source(device: &str) -> Option<(windows_sys::Win32::Foundation::LUID, u32)> {
+    use windows_sys::Win32::Devices::Display::*;
+    // Asked twice when the monitors change in between.
+    for _ in 0..3 {
+        let (mut paths, mut modes) = (0u32, 0u32);
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) } != 0 {
+            return None;
+        }
+        let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        match unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), std::ptr::null_mut()) } {
+            0 => {}
+            windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER => continue,
+            _ => return None,
+        }
+        return path.iter().take(paths as usize).find_map(|p| {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            };
+            let named = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0;
+            let gdi = String::from_utf16_lossy(&source.viewGdiDeviceName);
+            (named && gdi.trim_end_matches('\0').trim_start_matches(r"\\.\").eq_ignore_ascii_case(device)).then_some((p.sourceInfo.adapterId, p.sourceInfo.id))
+        });
+    }
+    None
+}
+
+/// Windows' own requests for a monitor's scale, the ones its Display
+/// settings use and its documentation leaves out: the scale in steps from
+/// the one Windows recommends (see monitors::windows_scales).
+const GET_DPI_SCALE: i32 = -3;
+const SET_DPI_SCALE: i32 = -4;
+
+#[repr(C)]
+struct DpiScaleGet {
+    header: windows_sys::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min: i32,
+    cur: i32,
+    max: i32,
+}
+
+#[repr(C)]
+struct DpiScaleSet {
+    header: windows_sys::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    scale: i32,
+}
+
+fn dpi_header(kind: i32, size: usize, (adapter, id): (windows_sys::Win32::Foundation::LUID, u32)) -> windows_sys::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    windows_sys::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, size: size as u32, adapterId: adapter, id }
+}
+
+/// A monitor's scale: the lowest, the one it's at and the highest, each in
+/// steps from the one Windows recommends.
+fn dpi_scale(source: (windows_sys::Win32::Foundation::LUID, u32)) -> Option<(i32, i32, i32)> {
+    let mut get = DpiScaleGet { header: dpi_header(GET_DPI_SCALE, std::mem::size_of::<DpiScaleGet>(), source), min: 0, cur: 0, max: 0 };
+    (unsafe { windows_sys::Win32::Devices::Display::DisplayConfigGetDeviceInfo(&mut get.header) } == 0).then_some((get.min, get.cur, get.max))
+}
+
+/// Puts a monitor's desktop at `percent`, as Display settings does (kept).
+fn set_monitor_scale(device: &str, percent: u32) -> Result<(), String> {
+    let source = display_source(device).ok_or("Windows didn't say which monitor that is.")?;
+    let (min, cur, max) = dpi_scale(source).ok_or("Windows didn't say which scales this monitor has.")?;
+    let (_, _, all) = crate::monitors::windows_scales(min, cur, max).ok_or("Windows didn't say which scales this monitor has.")?;
+    if !all.contains(&percent) {
+        let list = all.iter().map(|p| format!("{p}%")).collect::<Vec<_>>().join(", ");
+        return Err(format!("This monitor's scales are {list}."));
+    }
+    let step = crate::monitors::windows_scale_step(min, percent).ok_or("Windows has no such scale.")?;
+    let set = DpiScaleSet { header: dpi_header(SET_DPI_SCALE, std::mem::size_of::<DpiScaleSet>(), source), scale: step };
+    match unsafe { windows_sys::Win32::Devices::Display::DisplayConfigSetDeviceInfo(&set.header) } {
+        0 => Ok(()),
+        code => Err(format!("Windows didn't change the scale (error {code}).")),
+    }
+}
+
+/// Waits (2 s at most) until Windows answers for a monitor's scale again: for
+/// a moment after it changes size it doesn't, and its scale can't be set or
+/// listed.
+fn settle(device: &str) {
+    for _ in 0..20 {
+        if display_source(device).and_then(dpi_scale).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Sets monitor `id` (from `displays`) to a size, a scale (2: 200%), or
+/// both. Run in the desktop session, whose monitors and scale these are.
+pub fn display_set(id: &str, size: Option<(u32, u32)>, scale: Option<f64>) -> Value {
+    dpi_aware();
+    let ms = monitors();
+    let Some((device, _, _)) = id.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).and_then(|i| ms.get(i)) else {
+        return json!({ "ok": false, "error": format!("There's no monitor {id} here.") });
+    };
+    let done = size.map_or(Ok(()), |size| set_monitor_size(device, size).map(|()| settle(device))).and_then(|()| scale.map_or(Ok(()), |s| set_monitor_scale(device, (s * 100.).round() as u32)));
+    match done {
+        Ok(()) => json!({ "ok": true }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// `muxen-agent display-set <id> <width|-> <height|-> <scale|->`: prints
+/// what `display_set` says (see client.rs).
+pub fn run_display_set(args: &[String]) -> i32 {
+    let arg = |i: usize| args.get(i).map(String::as_str).filter(|a| *a != "-");
+    let size = arg(1).and_then(|w| w.parse().ok()).zip(arg(2).and_then(|h| h.parse().ok()));
+    let scale = arg(3).and_then(|s| s.parse().ok());
+    println!("{}", display_set(arg(0).unwrap_or(""), size, scale));
+    0
 }
 
 /// A display, or one app's window, captured with GDI.
@@ -1160,7 +1343,7 @@ pub fn start_in_desktop(args: &[String]) -> Result<TcpStream, String> {
 const GUI_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// `muxen-agent gui-serve`, in the desktop session: runs what links ask for
-/// (`screen`, `clip`, `displays`, `windows`) with each connection as the program's stdin
+/// (`screen`, `clip`, `displays`, `display-set`, `windows`) with each connection as the program's stdin
 /// and stdout. A connection sends the token from gui.port, then
 /// `{"run": [args]}`.
 pub fn gui_serve() -> i32 {
@@ -1216,7 +1399,7 @@ pub fn gui_serve() -> i32 {
             let Some(req) = line(&mut conn).and_then(|l| serde_json::from_str::<Value>(&l).ok()) else { return };
             let args: Vec<String> = req["run"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             // Only the programs that need the desktop session.
-            if !matches!(args.first().map(String::as_str), Some("screen" | "clip" | "displays" | "windows" | "version")) {
+            if !matches!(args.first().map(String::as_str), Some("screen" | "clip" | "displays" | "display-set" | "windows" | "version")) {
                 return;
             }
             let _ = conn.set_read_timeout(None);

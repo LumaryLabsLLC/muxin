@@ -71,9 +71,10 @@ foreach ($d in ($dirs | Sort-Object -Unique)) {
 # --- The machine --------------------------------------------------------------
 # Someone signed in to the desktop (Explorer runs in their session): there's a screen to show.
 if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 }) { kv 'desktop' 'yes' } else { kv 'desktop' 'no' }
-# A battery means a laptop (PCSystemType 2 is "mobile").
-$cs = Get-CimInstance Win32_ComputerSystem
-if ($cs) { kv 'form_factor' ($(if ($cs.PCSystemType -eq 2) { 'laptop' } else { 'desktop' })) }
+# SMBIOS chassis type, as on Linux: 8-10, 14, 31, 32 are portables. Not
+# PCSystemType: a mini PC built on a laptop's chips says "mobile" there.
+$chassis = @((Get-CimInstance Win32_SystemEnclosure -ErrorAction SilentlyContinue).ChassisTypes)
+if ($chassis.Count) { kv 'form_factor' ($(if ($chassis | Where-Object { $_ -in 8, 9, 10, 14, 31, 32 }) { 'laptop' } else { 'desktop' })) }
 # An administrator's ssh session is elevated: like passwordless sudo.
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if ($me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { kv 'sudo' 'passwordless' } else { kv 'sudo' 'password' }

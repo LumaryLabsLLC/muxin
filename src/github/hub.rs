@@ -3,6 +3,8 @@
 //! repository's issues, pull requests and Actions runs. Read-only, through the
 //! same ETag-cached client as runner status.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
@@ -386,6 +388,12 @@ struct RawReview {
     author_association: String,
 }
 
+#[derive(Deserialize)]
+struct RawPermission {
+    #[serde(default)]
+    permission: String,
+}
+
 /// A comment on a pull request's code. Its text is left out on purpose: a
 /// watch only says who commented where.
 #[derive(Deserialize)]
@@ -632,9 +640,14 @@ impl Client {
     }
 
     /// A pull request as a watch needs it: its state, whether it merges, its
-    /// checks, and the reviews and comments on its code (those updated since
-    /// `since`, when given), never their text.
-    pub async fn pull_read(&self, settings: &GitHubSettings, full_name: &str, number: u64, since: Option<DateTime<Utc>>) -> Result<PullRead, String> {
+    /// checks, and the reviews and comments on its code, never their text. The
+    /// requests are the same every time, so GitHub answers "not modified" (which
+    /// costs no rate limit) while nothing changed.
+    ///
+    /// Only people who can write to the repository keep their `association`: a
+    /// member or collaborator who can only read gets "READ", so a watch never
+    /// wakes an agent for them.
+    pub async fn pull_read(&self, settings: &GitHubSettings, full_name: &str, number: u64) -> Result<PullRead, String> {
         self.configure(settings);
         let p: RawPull = self.get(&format!("/repos/{full_name}/pulls/{number}")).await.map_err(|e| e.message)?;
         let state = match (&p.merged_at, p.state.as_str(), p.draft) {
@@ -643,31 +656,59 @@ impl Client {
             (None, _, true) => "draft",
             _ => "open",
         };
-        let since = since.map(|t| format!("&since={}", t.format("%Y-%m-%dT%H:%M:%SZ"))).unwrap_or_default();
         let checks_path = format!("/repos/{full_name}/commits/{}/check-runs?per_page=100", p.head.sha);
         let reviews_path = format!("/repos/{full_name}/pulls/{number}/reviews?per_page=100");
-        let comments_path = format!("/repos/{full_name}/pulls/{number}/comments?per_page=100{since}");
+        let comments_path = format!("/repos/{full_name}/pulls/{number}/comments?per_page=100");
         let (runs, reviews, comments) = futures::join!(self.get::<RawCheckRuns>(&checks_path), self.get_all::<Vec<RawReview>>(&reviews_path, 3), self.get_all::<Vec<RawReviewComment>>(&comments_path, 3));
         // Without its checks or its comments it would read as "nothing new": better to say it failed.
         let runs = runs.map_err(|e| e.message)?;
         let reviews = reviews.map_err(|e| e.message)?;
         let comments = comments.map_err(|e| e.message)?;
-        Ok(PullRead {
-            state: state.into(),
-            mergeable: p.mergeable,
-            head: p.head.name,
-            checks: checks_of(runs.check_runs),
-            reviews: reviews
-                .into_iter()
-                .flatten()
-                .map(|r| Said { id: r.id, author: r.user.map(|u| u.login).unwrap_or_default(), association: r.author_association, path: None, line: None, state: r.state })
-                .collect(),
-            comments: comments
-                .into_iter()
-                .flatten()
-                .map(|c| Said { id: c.id, author: c.user.map(|u| u.login).unwrap_or_default(), association: c.author_association, path: c.path, line: c.line.or(c.original_line), state: String::new() })
-                .collect(),
-        })
+        let mut reviews: Vec<Said> = reviews
+            .into_iter()
+            .flatten()
+            .map(|r| Said { id: r.id, author: r.user.map(|u| u.login).unwrap_or_default(), association: r.author_association, path: None, line: None, state: r.state })
+            .collect();
+        let mut comments: Vec<Said> = comments
+            .into_iter()
+            .flatten()
+            .map(|c| Said { id: c.id, author: c.user.map(|u| u.login).unwrap_or_default(), association: c.author_association, path: c.path, line: c.line.or(c.original_line), state: String::new() })
+            .collect();
+        self.confirm_writers(full_name, reviews.iter_mut().chain(comments.iter_mut())).await;
+        Ok(PullRead { state: state.into(), mergeable: p.mergeable, head: p.head.name, checks: checks_of(runs.check_runs), reviews, comments })
+    }
+
+    /// GitHub's "member" and "collaborator" include people who can only read
+    /// the repository. For those, asks what they can do there (once an hour
+    /// per person) and downgrades the others to "READ". When it can't tell, the
+    /// answer is no.
+    async fn confirm_writers(&self, full_name: &str, said: impl Iterator<Item = &mut Said>) {
+        static KNOWN: std::sync::Mutex<Option<HashMap<(String, String), (std::time::Instant, bool)>>> = std::sync::Mutex::new(None);
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+        let mut asked: Vec<String> = Vec::new();
+        let mut doubtful: Vec<&mut Said> = said.filter(|s| matches!(s.association.as_str(), "MEMBER" | "COLLABORATOR")).collect();
+        for s in &doubtful {
+            let key = (full_name.to_string(), s.author.clone());
+            let known = KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).is_some_and(|(at, _)| at.elapsed() < FRESH);
+            if !known && !asked.contains(&s.author) {
+                asked.push(s.author.clone());
+            }
+        }
+        for login in asked {
+            let path = format!("/repos/{full_name}/collaborators/{}/permission", query_value(&login));
+            // Not kept when GitHub didn't answer: it asks again next time, and meanwhile it's no.
+            let Ok(p) = self.get::<RawPermission>(&path).await else { continue };
+            let writes = matches!(p.permission.as_str(), "admin" | "maintain" | "write");
+            KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert((full_name.to_string(), login), (std::time::Instant::now(), writes));
+        }
+        let known = KNOWN.lock().unwrap();
+        let known = known.as_ref();
+        for s in doubtful.iter_mut() {
+            let writes = known.and_then(|k| k.get(&(full_name.to_string(), s.author.clone()))).is_some_and(|(_, w)| *w);
+            if !writes {
+                s.association = "READ".into();
+            }
+        }
     }
 
     /// The pull request for a branch of a repository (the newest, open or not),

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{TimeZone, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::github::hub::{PullRead, Said};
@@ -45,8 +45,8 @@ const MAX_FAILED_READS: u32 = 8;
 const WINDOW_SEEN: i64 = 300;
 /// A stopped watch is kept (to say why) for this long.
 const KEEP_STOPPED: i64 = 3 * 24 * 3600;
-/// Comments are asked for from a little before the last read.
-const OVERLAP: i64 = 300;
+/// Reads wait while GitHub says fewer requests than this are left for now.
+const RATE_RESERVE: u32 = 500;
 /// How many checks or people one line names.
 const NAMED: usize = 3;
 
@@ -433,6 +433,13 @@ impl Watch {
     }
 }
 
+/// GitHub says (as of its last answer) that the requests left are few and its
+/// limit hasn't reset: the watches wait instead of using up what the rest of
+/// Muxin needs.
+fn rate_low(rate: Option<crate::github::Rate>, now: i64) -> bool {
+    rate.is_some_and(|r| r.remaining < RATE_RESERVE && r.reset_at.timestamp() > now)
+}
+
 /// A session may be told something now: its agent is idle or done, and nobody
 /// typed in it for a minute (`typed`: how long ago, if they did).
 pub fn quiet(state: &str, typed: Option<Duration>) -> bool {
@@ -692,12 +699,15 @@ impl Engine {
         }
         let (Some(repo), Some(number)) = (w.repo.clone(), w.number) else { return };
         if w.due(now) {
-            let since = w.seen.as_ref().and_then(|s| Utc.timestamp_opt(s.at - OVERLAP, 0).single());
-            match self.github().pull_read(&self.settings().github, &repo, number, since).await {
+            if rate_low(self.github().rate(), now) {
+                w.next_read = now + READ_EVERY;
+                return;
+            }
+            match self.github().pull_read(&self.settings().github, &repo, number).await {
                 Ok(read) if !subject.branch.is_empty() && read.head != subject.branch => w.stop("its branch isn't the pull request's", now),
                 Ok(read) => w.read_ok(diff(w.seen.as_ref(), &read, now), now),
                 Err(e) => {
-                    tracing::debug!("watching {repo}#{number}: {e}");
+                    tracing::debug!("a watched pull request couldn't be read: {e}");
                     w.read_failed(now);
                 }
             }
@@ -710,7 +720,7 @@ impl Engine {
             };
             match sent {
                 Ok(()) => w.woke(now),
-                Err(e) => tracing::debug!("telling {} about its pull request: {e}", w.session),
+                Err(e) => tracing::debug!("a session couldn't be told about its pull request: {e}"),
             }
         }
     }
@@ -738,6 +748,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+
     use crate::github::hub::Checks;
 
     fn said(id: u64, author: &str, association: &str) -> Said {
@@ -838,13 +850,33 @@ mod tests {
         for ok in ["OWNER", "MEMBER", "COLLABORATOR"] {
             assert!(trusted(ok));
         }
-        for no in ["", "NONE", "CONTRIBUTOR", "FIRST_TIMER", "owner"] {
+        for no in ["", "NONE", "READ", "CONTRIBUTOR", "FIRST_TIMER", "owner"] {
             assert!(!trusted(no), "{no}");
         }
         // The status says so.
         let mut w = Watch::new("mac/claude-a", Some("acme/api".into()), Some(12), 0);
         w.from_others = 2;
         assert_eq!(w.status(true).status, "Watching PR #12 · 2 comments from others, not passed on");
+    }
+
+    #[test]
+    fn reads_wait_when_github_has_few_requests_left() {
+        let rate = |remaining, reset: i64| Some(crate::github::Rate { limit: 5000, remaining, reset_at: Utc.timestamp_opt(reset, 0).unwrap() });
+        assert!(rate_low(rate(100, 2000), 1000));
+        assert!(!rate_low(rate(100, 900), 1000), "it has reset");
+        assert!(!rate_low(rate(4000, 2000), 1000));
+        assert!(!rate_low(None, 1000));
+    }
+
+    #[test]
+    fn a_watch_is_off_until_asked_for() {
+        let dir = scratch("off-by-default");
+        assert!(load(&dir).watches.is_empty());
+        assert!(status_of(&dir, "mac/claude-a").is_none());
+        assert!(!file(&dir).exists());
+        start(&dir, "mac/claude-a", None, None).unwrap();
+        assert!(status_of(&dir, "mac/claude-a").is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

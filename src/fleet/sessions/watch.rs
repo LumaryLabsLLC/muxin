@@ -1149,7 +1149,7 @@ mod tests {
 
     #[test]
     fn a_forks_pull_request_is_watched_where_it_is() {
-        let git = super::git::GitStatus { repo: Some("someone/api".into()), pull: Some(on_the_parent()), ..Default::default() };
+        let git = crate::fleet::sessions::git::GitStatus { repo: Some("someone/api".into()), pull: Some(on_the_parent()), ..Default::default() };
         let mut snapshot = Snapshot::default();
         snapshot.sessions.push(SessionInfo { id: "mac/claude-a".into(), status: "running".into(), git: Some(git), ..Default::default() });
         let subject = subject_of(&snapshot, "mac/claude-a").unwrap();

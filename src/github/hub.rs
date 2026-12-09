@@ -3,8 +3,6 @@
 //! repository's issues, pull requests and Actions runs. Read-only, through the
 //! same ETag-cached client as runner status.
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};

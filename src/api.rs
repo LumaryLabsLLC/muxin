@@ -3419,13 +3419,15 @@ async fn watch_subject(engine: &Arc<Engine>, target: WatchTarget) -> ApiResult<(
         let b = resolve_box(engine, &id).await?;
         look_at_stale_git(engine, std::iter::once(b.machine_id.as_str())).await;
         let b = engine.find_box(&b.id).unwrap_or(b);
-        return Ok((b.id, b.git.as_ref().and_then(|g| g.repo.clone()), b.git.and_then(|g| g.pull)));
+        let pull = b.git.as_ref().and_then(|g| g.pull.clone());
+        return Ok((b.id, sessions::watch::pull_repo(b.git.and_then(|g| g.repo), pull.as_ref()), pull));
     }
     let s = terminal_session(engine, &id).await?;
     // What its work changed is in the published snapshot, not in a session read from its machine.
     look_at_stale_git(engine, std::iter::once(s.machine_id.as_str())).await;
     let git = engine.current().sessions.iter().find(|x| x.id == s.id).and_then(|x| x.git.clone()).or(s.git.clone());
-    Ok((sessions::watch::key(&s), git.as_ref().and_then(|g| g.repo.clone()), git.and_then(|g| g.pull)))
+    let pull = git.as_ref().and_then(|g| g.pull.clone());
+    Ok((sessions::watch::key(&s), sessions::watch::pull_repo(git.and_then(|g| g.repo), pull.as_ref()), pull))
 }
 
 /// Starts or stops watching a session's pull request: while the Muxin window

@@ -390,7 +390,7 @@ impl Watch {
 
     /// Due for a read.
     pub fn due(&self, now: i64) -> bool {
-        self.active() && now >= self.next_read
+        self.active() && self.ending.is_none() && now >= self.next_read
     }
 
     /// A read worked: what it found waits to be told.
@@ -577,6 +577,12 @@ struct Subject {
     typing: String,
 }
 
+/// The repository a pull request is on: where its address says, which for a
+/// fork's branch is the repository it was forked from, not the checkout's own.
+pub fn pull_repo(git_repo: Option<String>, pull: Option<&BranchPull>) -> Option<String> {
+    pull.and_then(|p| crate::github::hub::issue_ref(&p.url)).map(|(repo, _)| repo).or(git_repo)
+}
+
 /// The key a session's watch is kept under: a box's agent is its box.
 pub fn key(s: &SessionInfo) -> String {
     if s.box_id.as_deref() == Some(s.name.as_str()) { s.name.clone() } else { s.id.clone() }
@@ -595,7 +601,7 @@ fn subject_of(snapshot: &Snapshot, key: &str) -> Option<Subject> {
         return Some(Subject {
             boxed: Some(b.id.clone()),
             branch: b.git.as_ref().map(|g| g.branch.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| b.branch.clone()),
-            repo: b.git.as_ref().and_then(|g| g.repo.clone()),
+            repo: pull_repo(b.git.as_ref().and_then(|g| g.repo.clone()), b.git.as_ref().and_then(|g| g.pull.as_ref())),
             pull: b.git.as_ref().and_then(|g| g.pull.clone()),
             state,
             over: None,
@@ -606,7 +612,7 @@ fn subject_of(snapshot: &Snapshot, key: &str) -> Option<Subject> {
     Some(Subject {
         boxed: None,
         branch: s.git.as_ref().map(|g| g.branch.clone()).unwrap_or_default(),
-        repo: s.git.as_ref().and_then(|g| g.repo.clone()),
+        repo: pull_repo(s.git.as_ref().and_then(|g| g.repo.clone()), s.git.as_ref().and_then(|g| g.pull.as_ref())),
         pull: s.git.as_ref().and_then(|g| g.pull.clone()),
         state: s.state.clone(),
         over: if s.status == "exited" {
@@ -618,6 +624,20 @@ fn subject_of(snapshot: &Snapshot, key: &str) -> Option<Subject> {
         },
         typing: s.id.clone(),
     })
+}
+
+/// What a watch takes from the session's own pull request: its number, and the
+/// repository it is on (a fork's is on the parent, not the checkout's own).
+fn adopt_pull(w: &mut Watch, subject: &Subject) {
+    if let Some(p) = &subject.pull
+        && w.number.is_none_or(|n| n == p.number)
+    {
+        w.number = Some(p.number);
+        w.repo = subject.repo.clone().or(w.repo.take());
+    }
+    if w.repo.is_none() {
+        w.repo = subject.repo.clone();
+    }
 }
 
 impl Engine {
@@ -689,26 +709,20 @@ impl Engine {
             w.stop(why, now);
             return;
         }
-        if w.number.is_none()
-            && let Some(p) = &subject.pull
-        {
-            w.number = Some(p.number);
-        }
-        if w.repo.is_none() {
-            w.repo = subject.repo.clone();
-        }
+        adopt_pull(w, &subject);
         let (Some(repo), Some(number)) = (w.repo.clone(), w.number) else { return };
         if w.due(now) {
             if rate_low(self.github().rate(), now) {
                 w.next_read = now + READ_EVERY;
-                return;
-            }
-            match self.github().pull_read(&self.settings().github, &repo, number).await {
+            } else {
+                match self.github().pull_read(&self.settings().github, &repo, number).await {
                 Ok(read) if !subject.branch.is_empty() && read.head != subject.branch => w.stop("its branch isn't the pull request's", now),
                 Ok(read) => w.read_ok(diff(w.seen.as_ref(), &read, now), now),
-                Err(e) => {
-                    tracing::debug!("a watched pull request couldn't be read: {e}");
+                Err(_) => {
+                    // Not what GitHub said: its message can carry addresses and names.
+                    tracing::debug!("a watched pull request couldn't be read");
                     w.read_failed(now);
+                }
                 }
             }
         }
@@ -720,7 +734,7 @@ impl Engine {
             };
             match sent {
                 Ok(()) => w.woke(now),
-                Err(e) => tracing::debug!("a session couldn't be told about its pull request: {e}"),
+                Err(_) => tracing::debug!("a session couldn't be told about its pull request"),
             }
         }
     }
@@ -1127,5 +1141,36 @@ mod tests {
         assert_eq!(subject_of(&snapshot, "mac/claude-a").unwrap().over, Some("session ended"));
         assert_eq!(subject_of(&snapshot, "mac/claude-b").unwrap().over, Some("its session can't be typed into"));
         assert_eq!(subject_of(&snapshot, "mac/claude-c").unwrap().over, None);
+    }
+
+    fn on_the_parent() -> crate::github::hub::BranchPull {
+        crate::github::hub::BranchPull { number: 7, title: "Fix".into(), state: "open".into(), url: "https://github.com/acme/api/pull/7".into(), checks: Checks::default() }
+    }
+
+    #[test]
+    fn a_forks_pull_request_is_watched_where_it_is() {
+        let git = super::git::GitStatus { repo: Some("someone/api".into()), pull: Some(on_the_parent()), ..Default::default() };
+        let mut snapshot = Snapshot::default();
+        snapshot.sessions.push(SessionInfo { id: "mac/claude-a".into(), status: "running".into(), git: Some(git), ..Default::default() });
+        let subject = subject_of(&snapshot, "mac/claude-a").unwrap();
+        assert_eq!(subject.repo.as_deref(), Some("acme/api"));
+        // A watch started with the checkout's own repository (the fork) moves to the pull request's.
+        let mut w = Watch::new("mac/claude-a", Some("someone/api".into()), None, 0);
+        adopt_pull(&mut w, &subject);
+        assert_eq!((w.repo.as_deref(), w.number), (Some("acme/api"), Some(7)));
+        // A number the person chose is left alone, and so is its repository.
+        let mut w = Watch::new("mac/claude-a", Some("someone/api".into()), Some(9), 0);
+        adopt_pull(&mut w, &subject);
+        assert_eq!((w.repo.as_deref(), w.number), (Some("someone/api"), Some(9)));
+        // Without a pull request, the checkout's own repository.
+        assert_eq!(pull_repo(Some("someone/api".into()), None).as_deref(), Some("someone/api"));
+    }
+
+    #[test]
+    fn a_watch_that_is_ending_is_not_read_again() {
+        let mut w = Watch::new("mac/claude-a", Some("acme/api".into()), Some(7), 0);
+        assert!(w.due(0));
+        w.ending = Some("merged".into());
+        assert!(!w.due(10_000));
     }
 }

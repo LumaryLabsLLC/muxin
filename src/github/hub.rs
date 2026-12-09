@@ -388,6 +388,26 @@ struct RawReview {
     author_association: String,
 }
 
+/// How long what GitHub said about a person's permission is believed.
+const WRITER_FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What an answer about a person's permission says: whether they can write.
+/// None when GitHub didn't answer. A token without push access to the
+/// repository (a pull request from a fork) gets 403 or 404 for every
+/// question: that is "no", and it is remembered like any answer.
+fn writer_verdict(answer: Result<RawPermission, super::ApiError>) -> Option<bool> {
+    match answer {
+        Ok(p) => Some(matches!(p.permission.as_str(), "admin" | "maintain" | "write")),
+        Err(e) if e.status.is_some_and(|s| s.as_u16() == 403 || s.as_u16() == 404) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// An answer counts only while it is fresh, and only when it says yes.
+fn may_write(entry: Option<&(std::time::Instant, bool)>, now: std::time::Instant) -> bool {
+    entry.is_some_and(|(at, writes)| now.duration_since(*at) < WRITER_FRESH && *writes)
+}
+
 #[derive(Deserialize)]
 struct RawPermission {
     #[serde(default)]
@@ -680,34 +700,34 @@ impl Client {
 
     /// GitHub's "member" and "collaborator" include people who can only read
     /// the repository. For those, asks what they can do there (once an hour
-    /// per person) and downgrades the others to "READ". When it can't tell, the
-    /// answer is no.
+    /// per person) and downgrades the others to "READ". When it can't tell, or
+    /// the answer is older than an hour, the answer is no.
     async fn confirm_writers(&self, full_name: &str, said: impl Iterator<Item = &mut Said>) {
-        /// (repository, login) -> when asked, whether they can write.
-        type Writers = HashMap<(String, String), (std::time::Instant, bool)>;
-        static KNOWN: std::sync::Mutex<Option<Writers>> = std::sync::Mutex::new(None);
-        const FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
-        let mut asked: Vec<String> = Vec::new();
         let mut doubtful: Vec<&mut Said> = said.filter(|s| matches!(s.association.as_str(), "MEMBER" | "COLLABORATOR")).collect();
-        for s in &doubtful {
-            let key = (full_name.to_string(), s.author.clone());
-            let known = KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).is_some_and(|(at, _)| at.elapsed() < FRESH);
+        let mut asked: Vec<String> = Vec::new();
+        for s in doubtful.iter().filter(|s| !s.author.is_empty()) {
+            let known = self.writers.lock().unwrap().get(&(full_name.to_string(), s.author.clone())).is_some_and(|(at, _)| at.elapsed() < WRITER_FRESH);
             if !known && !asked.contains(&s.author) {
                 asked.push(s.author.clone());
             }
         }
         for login in asked {
             let path = format!("/repos/{full_name}/collaborators/{}/permission", query_value(&login));
-            // Not kept when GitHub didn't answer: it asks again next time, and meanwhile it's no.
-            let Ok(p) = self.get::<RawPermission>(&path).await else { continue };
-            let writes = matches!(p.permission.as_str(), "admin" | "maintain" | "write");
-            KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert((full_name.to_string(), login), (std::time::Instant::now(), writes));
+            let key = (full_name.to_string(), login);
+            match writer_verdict(self.get::<RawPermission>(&path).await) {
+                Some(writes) => {
+                    self.writers.lock().unwrap().insert(key, (std::time::Instant::now(), writes));
+                }
+                // GitHub didn't answer: what was known is dropped, so it asks again next time, and meanwhile it's no.
+                None => {
+                    self.writers.lock().unwrap().remove(&key);
+                }
+            }
         }
-        let known = KNOWN.lock().unwrap();
-        let known = known.as_ref();
+        let known = self.writers.lock().unwrap();
         for s in doubtful.iter_mut() {
-            let writes = known.and_then(|k| k.get(&(full_name.to_string(), s.author.clone()))).is_some_and(|(_, w)| *w);
-            if !writes {
+            let entry = known.get(&(full_name.to_string(), s.author.clone()));
+            if s.author.is_empty() || !may_write(entry, std::time::Instant::now()) {
                 s.association = "READ".into();
             }
         }
@@ -773,6 +793,52 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_or_unknown_permission_is_not_write_access() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let old = now - WRITER_FRESH - Duration::from_secs(1);
+        assert!(may_write(Some(&(now, true)), now));
+        assert!(!may_write(Some(&(old, true)), now), "an hour old: asked again, meanwhile no");
+        assert!(!may_write(Some(&(now, false)), now));
+        assert!(!may_write(None, now));
+    }
+
+    #[test]
+    fn what_github_says_of_a_permission() {
+        let answer = |permission: &str| Ok(RawPermission { permission: permission.into() });
+        for yes in ["admin", "maintain", "write"] {
+            assert_eq!(writer_verdict(answer(yes)), Some(true), "{yes}");
+        }
+        for no in ["triage", "read", "none", ""] {
+            assert_eq!(writer_verdict(answer(no)), Some(false), "{no}");
+        }
+        let failed = |code: u16| Err(super::super::ApiError { status: reqwest::StatusCode::from_u16(code).ok(), message: String::new() });
+        // A token without push access to the repository: "no", remembered.
+        assert_eq!(writer_verdict(failed(403)), Some(false));
+        assert_eq!(writer_verdict(failed(404)), Some(false));
+        // Not an answer: ask again.
+        assert_eq!(writer_verdict(failed(500)), None);
+        assert_eq!(writer_verdict(Err(super::super::ApiError { status: None, message: "offline".into() })), None);
+    }
+
+    #[test]
+    fn switching_account_or_host_forgets_who_can_write() {
+        use crate::config::GitHubSettings;
+        let client = Client::new();
+        let key = ("acme/api".to_string(), "alice".to_string());
+        let settings = GitHubSettings::default();
+        client.configure(&settings);
+        client.writers.lock().unwrap().insert(key.clone(), (std::time::Instant::now(), true));
+        client.configure(&settings);
+        assert!(client.writers.lock().unwrap().contains_key(&key), "same account: kept");
+        client.configure(&GitHubSettings { account: "someone-else".into(), ..settings.clone() });
+        assert!(client.writers.lock().unwrap().is_empty(), "another account: forgotten");
+        client.writers.lock().unwrap().insert(key, (std::time::Instant::now(), true));
+        client.configure(&GitHubSettings { api_url: "https://ghe.example.com/api/v3".into(), ..settings });
+        assert!(client.writers.lock().unwrap().is_empty(), "another host: forgotten");
+    }
+
     use super::*;
 
     #[test]

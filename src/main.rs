@@ -1831,7 +1831,11 @@ fn main() -> ExitCode {
             if !h.network.is_empty() {
                 out.push_str("\nOn this network:\n");
                 for n in &h.network {
-                    let note = if n.ssh { "" } else { "  (a Mac with Remote Login off: turn it on in System Settings › General › Sharing)" };
+                    let note = match (n.ssh, n.windows) {
+                        (true, _) => String::new(),
+                        (false, true) => format!("  (a Windows PC with OpenSSH Server off: in PowerShell as administrator there, {})", crate::fleet::discover::OPENSSH_ON),
+                        (false, false) => "  (a Mac with Remote Login off: turn it on in System Settings › General › Sharing)".to_string(),
+                    };
                     out.push_str(&format!("{}  {}{note}\n", n.host, n.name));
                 }
             }

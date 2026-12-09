@@ -1,30 +1,49 @@
 //! Computers on the local network, for adding machines: whatever advertises
-//! ssh over Bonjour (Macs with Remote Login on, Linux with Avahi), and Macs
-//! that don't (yet) — Remote Login is off there.
+//! ssh over Bonjour (Macs with Remote Login on, Linux with Avahi), Macs that
+//! don't (yet) — Remote Login is off there — and Windows PCs, which announce
+//! nothing over Bonjour and are asked directly.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
+
+/// The PowerShell that turns on a Windows PC's OpenSSH Server, now and at
+/// every start (installing it leaves the service off).
+pub const OPENSSH_ON: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Set-Service sshd -StartupType Automatic; Start-Service sshd";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkHost {
-    /// What it calls itself ("Mac-Webtech-025", "beelink").
+    /// What it calls itself ("Mac-Webtech-025", "beelink", "EVO-T2S").
     pub name: String,
-    /// Its Bonjour name, for ssh ("Mac-Webtech-025.local").
+    /// What to add it by: its Bonjour name ("Mac-Webtech-025.local"), or a
+    /// Windows PC's address when no name of it leads there.
     pub host: String,
     /// Its addresses on this network.
     pub addresses: Vec<String>,
-    /// Advertises ssh: it can be added as it is.
+    /// Answers ssh: it can be added as it is.
     pub ssh: bool,
     /// A Mac (Remote Login is how its ssh is turned on).
     pub mac: bool,
+    /// A Windows PC (OpenSSH Server is how its ssh is turned on).
+    pub windows: bool,
 }
 
-/// Apple devices that aren't computers (by their advertised model).
-fn not_a_computer(model: &str) -> bool {
-    ["AudioAccessory", "AppleTV", "iPhone", "iPad", "Watch", "RealityDevice", "iPod"].iter().any(|p| model.starts_with(p))
+/// Apple devices that aren't computers. HomePods and Apple TVs say their
+/// model; iPads and iPhones don't (nor do Macs), and tell by their flags: a
+/// Mac's have 0x20000, an iPad's 0x10000 instead.
+fn not_a_computer(model: &str, flags: Option<&str>) -> bool {
+    if !model.is_empty() {
+        return ["AudioAccessory", "AppleTV", "iPhone", "iPad", "Watch", "RealityDevice", "iPod"].iter().any(|p| model.starts_with(p));
+    }
+    flags.and_then(|f| u64::from_str_radix(f.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()).is_some_and(|f| f & 0x20000 == 0)
 }
 
 /// Listens on the local network for `listen`, then lists what answered.
@@ -44,8 +63,7 @@ pub fn browse(listen: Duration) -> Vec<NetworkHost> {
                     continue;
                 }
                 let apple = *ty == "_companion-link._tcp.local.";
-                let model = s.get_property_val_str("rpMd").unwrap_or("");
-                if apple && not_a_computer(model) {
+                if apple && not_a_computer(s.get_property_val_str("rpMd").unwrap_or(""), s.get_property_val_str("rpFl")) {
                     continue;
                 }
                 let instance = s.get_fullname().split('.').next().unwrap_or("").to_string();
@@ -55,6 +73,7 @@ pub fn browse(listen: Duration) -> Vec<NetworkHost> {
                     addresses: Vec::new(),
                     ssh: false,
                     mac: false,
+                    windows: false,
                 });
                 // The name people gave it reads better than the host name.
                 if apple && !instance.is_empty() {
@@ -74,8 +93,308 @@ pub fn browse(listen: Duration) -> Vec<NetworkHost> {
     }
     let _ = daemon.shutdown();
     let mut hosts: Vec<NetworkHost> = found.into_values().collect();
-    hosts.sort_by(|a, b| b.ssh.cmp(&a.ssh).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+    sort(&mut hosts);
     hosts
+}
+
+/// Ready to add first, then by name.
+fn sort(hosts: &mut [NetworkHost]) {
+    hosts.sort_by(|a, b| b.ssh.cmp(&a.ssh).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+}
+
+/// What Bonjour found, with the Windows PCs it couldn't: a computer it
+/// already lists by one of its addresses stays as it is.
+pub fn with_windows(mut found: Vec<NetworkHost>, pcs: Vec<NetworkHost>) -> Vec<NetworkHost> {
+    for pc in pcs {
+        if !found.iter().any(|n| n.addresses.iter().any(|a| pc.addresses.contains(a))) {
+            found.push(pc);
+        }
+    }
+    sort(&mut found);
+    found
+}
+
+const SSH: u16 = 22;
+const RDP: u16 = 3389;
+
+/// How long a computer gets to answer on a port: it's on this network.
+const ANSWER: Duration = Duration::from_millis(600);
+
+/// Windows PCs on this network. Windows announces nothing over Bonjour, so
+/// the other addresses of this computer's /24 are asked on two ports: ssh's,
+/// where OpenSSH Server's greeting says it's Windows', and Remote Desktop's,
+/// for a PC whose OpenSSH is still off. Each is named by its Remote Desktop
+/// certificate or the network's name for it, and added by its Bonjour name
+/// when that answers (Windows answers for its own), else by its address.
+pub async fn windows_pcs() -> Vec<NetworkHost> {
+    let Some(me) = this_address() else { return Vec::new() };
+    let spare = Arc::new(tokio::sync::Semaphore::new(sockets_to_spare()));
+    let [a, b, c, _] = me.octets();
+    let around = (1..=254).map(|d| Ipv4Addr::new(a, b, c, d)).filter(|ip| *ip != me);
+    let answered = futures::future::join_all(around.map(|ip| {
+        let spare = spare.clone();
+        async move {
+            let (ssh, rdp) = tokio::join!(ssh_greeting(ip, &spare), answers(ip, RDP, &spare));
+            (ip, ssh, rdp)
+        }
+    }))
+    .await;
+    let pcs = answered.into_iter().filter_map(|(ip, ssh, rdp)| {
+        let windows_ssh = ssh.as_deref().is_some_and(|g| g.to_ascii_lowercase().contains("windows"));
+        // Remote Desktop with no ssh at all: a PC whose OpenSSH is off.
+        // Beside another ssh, it's a Linux machine's xrdp.
+        (windows_ssh || (rdp && ssh.is_none())).then_some((ip, windows_ssh, rdp))
+    });
+    futures::future::join_all(pcs.map(|(ip, ssh, rdp)| describe(ip, ssh, rdp))).await
+}
+
+/// A Windows PC that answered, with its name and what to add it by.
+async fn describe(ip: Ipv4Addr, ssh: bool, rdp: bool) -> NetworkHost {
+    let blocking = |f: fn(Ipv4Addr) -> Option<String>| async move { tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || f(ip))).await.ok().and_then(Result::ok).flatten() };
+    let (cert, reverse) = tokio::join!(async { if rdp { blocking(rdp_name).await } else { None } }, blocking(reverse_name));
+    let name = cert.as_deref().or(reverse.as_deref()).and_then(|n| n.split('.').next()).filter(|n| !n.is_empty()).map(str::to_string);
+    // A name stays when its address changes: the first one leading here.
+    let mut host = ip.to_string();
+    let names = name.iter().map(|n| format!("{n}.local")).chain(reverse.filter(|r| r.contains('.') && !r.ends_with(".local")));
+    for candidate in names {
+        if leads_to(&candidate, ip).await {
+            host = candidate;
+            break;
+        }
+    }
+    NetworkHost { name: name.unwrap_or_else(|| ip.to_string()), host, addresses: vec![ip.to_string()], ssh, mac: false, windows: true }
+}
+
+async fn leads_to(name: &str, ip: Ipv4Addr) -> bool {
+    match tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((name, SSH))).await {
+        Ok(Ok(mut addresses)) => addresses.any(|a| a.ip() == IpAddr::V4(ip)),
+        _ => false,
+    }
+}
+
+/// This computer's address on the network it reaches others through (the
+/// socket only picks a route: nothing is sent). None off a private network.
+fn this_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:53").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if ip.is_private() && on_a_lan(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+/// Whether an address is a local network's (Wi-Fi, Ethernet), not a VPN
+/// tunnel's: the computers around that one are someone else's network.
+#[cfg(unix)]
+fn on_a_lan(me: Ipv4Addr) -> bool {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills in `list`, freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return false;
+    }
+    let mut lan = false;
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` is an entry of the list getifaddrs made, and an
+        // AF_INET address is a sockaddr_in.
+        let ifa = unsafe { &*at };
+        let mine = !ifa.ifa_addr.is_null()
+            && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET
+            && Ipv4Addr::from(u32::from_be(unsafe { (*ifa.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr })) == me;
+        if mine {
+            let flags = ifa.ifa_flags as libc::c_int;
+            lan = flags & libc::IFF_BROADCAST != 0 && flags & libc::IFF_POINTOPOINT == 0;
+            break;
+        }
+        at = ifa.ifa_next;
+    }
+    // SAFETY: `list` came from getifaddrs and isn't used after.
+    unsafe { libc::freeifaddrs(list) };
+    lan
+}
+
+#[cfg(not(unix))]
+fn on_a_lan(_: Ipv4Addr) -> bool {
+    true
+}
+
+/// How many connections to have open at once, within the files this process
+/// may have open (a Mac app gets 256).
+#[cfg(unix)]
+fn sockets_to_spare() -> usize {
+    let mut limit = libc::rlimit { rlim_cur: 256, rlim_max: 256 };
+    // SAFETY: getrlimit only writes the struct it's given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        limit.rlim_cur = 256;
+    }
+    let open = std::fs::read_dir(if cfg!(target_os = "linux") { "/proc/self/fd" } else { "/dev/fd" }).map(|d| d.count()).unwrap_or(64);
+    let spare = limit.rlim_cur.saturating_sub(open as libc::rlim_t + 64).min(256);
+    (spare as usize).max(16)
+}
+
+#[cfg(not(unix))]
+fn sockets_to_spare() -> usize {
+    256
+}
+
+async fn connect(ip: Ipv4Addr, port: u16) -> Option<tokio::net::TcpStream> {
+    tokio::time::timeout(ANSWER, tokio::net::TcpStream::connect((ip, port))).await.ok()?.ok()
+}
+
+async fn answers(ip: Ipv4Addr, port: u16, spare: &tokio::sync::Semaphore) -> bool {
+    let Ok(_turn) = spare.acquire().await else { return false };
+    connect(ip, port).await.is_some()
+}
+
+/// What answers on ssh's port: its greeting ("SSH-2.0-OpenSSH_for_Windows_9.5"),
+/// or "" from something that doesn't greet like ssh. None: nothing answers.
+async fn ssh_greeting(ip: Ipv4Addr, spare: &tokio::sync::Semaphore) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _turn = spare.acquire().await.ok()?;
+    let mut stream = connect(ip, SSH).await?;
+    let mut greeting = Vec::new();
+    let read = async {
+        let mut buf = [0u8; 256];
+        while !greeting.contains(&b'\n') && greeting.len() < 256 {
+            match stream.read(&mut buf).await {
+                Ok(n) if n > 0 => greeting.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
+    let line = String::from_utf8_lossy(&greeting).lines().next().unwrap_or("").trim().to_string();
+    if !line.starts_with("SSH-") {
+        return Some(String::new());
+    }
+    // Greeted back before leaving, so its log says the client closed rather
+    // than that one never said who it was.
+    let _ = tokio::time::timeout(Duration::from_millis(300), stream.write_all(b"SSH-2.0-Muxin\r\n")).await;
+    Some(line)
+}
+
+/// A PC's name from its Remote Desktop certificate, which Windows makes for
+/// itself under the PC's name. Only the certificate is read: the connection
+/// ends with the handshake.
+fn rdp_name(ip: Ipv4Addr) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut sock = std::net::TcpStream::connect_timeout(&SocketAddr::from((ip, RDP)), ANSWER).ok()?;
+    sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    sock.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    // An X.224 connection request asking for TLS (or CredSSP, which starts with it).
+    sock.write_all(&[3, 0, 0, 19, 14, 0xE0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0]).ok()?;
+    let mut head = [0u8; 4];
+    sock.read_exact(&mut head).ok()?;
+    let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+    if head[0] != 3 || !(19..=64).contains(&len) {
+        return None;
+    }
+    let mut reply = vec![0u8; len - 4];
+    sock.read_exact(&mut reply).ok()?;
+    // A negotiation response (2), not a failure (3), choosing a protocol that
+    // starts with TLS (0 is plain RDP).
+    let chosen = u32::from_le_bytes(reply.get(11..15)?.try_into().ok()?);
+    if reply.get(7) != Some(&2) || chosen == 0 {
+        return None;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = AnyCertificate(provider.signature_verification_algorithms);
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    let mut tls = rustls::ClientConnection::new(Arc::new(config), ServerName::IpAddress(IpAddr::V4(ip).into())).ok()?;
+    for _ in 0..16 {
+        if !tls.is_handshaking() {
+            break;
+        }
+        tls.complete_io(&mut sock).ok()?;
+    }
+    common_name(tls.peer_certificates()?.first()?.as_ref())
+}
+
+/// Takes any certificate: it's only read for the PC's name.
+#[derive(Debug)]
+struct AnyCertificate(WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.0)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
+/// A certificate's subject's common name: the last one in it, after the issuer's.
+fn common_name(der: &[u8]) -> Option<String> {
+    const CN: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let at = der.windows(CN.len()).rposition(|w| w == CN)? + CN.len();
+    let (&tag, rest) = der.get(at..)?.split_first()?;
+    let (&len, rest) = rest.split_first()?;
+    if len >= 0x80 {
+        return None;
+    }
+    let value = rest.get(..usize::from(len))?;
+    let name = match tag {
+        // BMPString: UTF-16.
+        0x1E => String::from_utf16(&value.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok()?,
+        // UTF8String, PrintableString, T61String, IA5String.
+        0x0C | 0x13 | 0x14 | 0x16 => String::from_utf8(value.to_vec()).ok()?,
+        _ => return None,
+    };
+    let name = name.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The network's name for an address ("evo-t2s.lan", from the router), if it
+/// has one.
+#[cfg(unix)]
+fn reverse_name(ip: Ipv4Addr) -> Option<String> {
+    // SAFETY: a zeroed sockaddr_in is a valid one to fill in.
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    addr.sin_family = libc::AF_INET as libc::sa_family_t;
+    addr.sin_addr.s_addr = u32::from(ip).to_be();
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+        addr.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    let mut host = [0 as libc::c_char; 256];
+    // SAFETY: getnameinfo reads `addr` and writes a terminated string of at
+    // most `host.len()` bytes into `host`.
+    let rc = unsafe {
+        libc::getnameinfo(
+            (&addr as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            host.as_mut_ptr(),
+            host.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: getnameinfo succeeded, so `host` holds a terminated string.
+    let name = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }.to_string_lossy().trim_end_matches('.').to_string();
+    (!name.is_empty() && name.parse::<IpAddr>().is_err()).then_some(name)
+}
+
+#[cfg(not(unix))]
+fn reverse_name(_: Ipv4Addr) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -84,10 +403,49 @@ mod tests {
 
     #[test]
     fn speakers_and_phones_are_not_machines() {
-        assert!(not_a_computer("AudioAccessory5,1"));
-        assert!(not_a_computer("AppleTV11,1"));
-        assert!(not_a_computer("iPhone15,2"));
-        assert!(!not_a_computer("MacBookPro18,3"));
-        assert!(!not_a_computer(""));
+        assert!(not_a_computer("AudioAccessory5,1", Some("0x62792")));
+        assert!(not_a_computer("AppleTV11,1", None));
+        assert!(not_a_computer("iPhone15,2", None));
+        assert!(!not_a_computer("MacBookPro18,3", None));
+        assert!(!not_a_computer("", None));
+    }
+
+    /// Recent iPads and Macs both leave their model out; their flags differ
+    /// (as seen on a real network: three Macs 0x20000, an iPad 0x10000).
+    #[test]
+    fn an_ipad_without_its_model_is_not_a_mac() {
+        assert!(not_a_computer("", Some("0x10000")));
+        assert!(!not_a_computer("", Some("0x20000")));
+        assert!(!not_a_computer("", Some("0x62792")));
+        // Flags that don't read as a number: as before, a Mac.
+        assert!(!not_a_computer("", Some("x")));
+    }
+
+    fn host(name: &str, ip: &str, ssh: bool) -> NetworkHost {
+        NetworkHost { name: name.into(), host: format!("{name}.local"), addresses: vec![ip.into()], ssh, mac: false, windows: false }
+    }
+
+    #[test]
+    fn windows_pcs_join_what_bonjour_found() {
+        let found = vec![host("umbrel", "192.168.1.5", true), host("Studio", "192.168.1.6", false)];
+        let pc = NetworkHost { windows: true, ..host("EVO-T2S", "192.168.1.7", false) };
+        // One Bonjour already lists by its address stays as Bonjour has it.
+        let xrdp = NetworkHost { windows: true, ..host("umbrel-rdp", "192.168.1.5", false) };
+        let all = with_windows(found, vec![pc, xrdp]);
+        let names: Vec<&str> = all.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["umbrel", "EVO-T2S", "Studio"]);
+        assert!(all[1].windows && !all[0].windows);
+    }
+
+    /// A Remote Desktop certificate Windows makes for itself: issuer and
+    /// subject both CN=EVO-T2S. Built by hand around the parts read.
+    #[test]
+    fn reads_the_subjects_common_name() {
+        let name = |tag: u8, value: &[u8]| [&[0x30, 0x0c + value.len() as u8, 0x31, 0x0a + value.len() as u8, 0x30, 0x08 + value.len() as u8, 0x06, 0x03, 0x55, 0x04, 0x03, tag, value.len() as u8][..], value].concat();
+        let cert = [name(0x0c, b"Corp CA"), vec![0x30, 0x00], name(0x0c, b"EVO-T2S")].concat();
+        assert_eq!(common_name(&cert).as_deref(), Some("EVO-T2S"));
+        let bmp: Vec<u8> = "PC-1".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(common_name(&name(0x1e, &bmp)).as_deref(), Some("PC-1"));
+        assert_eq!(common_name(b"no name here"), None);
     }
 }

@@ -107,7 +107,6 @@ impl Root {
         let chips = self.snapshot.machines.iter().map(|m| {
             let can = !m.is_down() && m.probe.is_some();
             let on = can && targets.contains(&m.id);
-            let (from, to) = format::machine_tile(m);
             let id = m.id.clone();
             div()
                 .id(SharedString::from(format!("run-on-{}", m.id)))
@@ -128,7 +127,7 @@ impl Root {
                     let why: SharedString = if m.is_disconnected() { "Disconnected".into() } else if m.is_asleep() { "Asleep".into() } else { "Offline".into() };
                     d.tooltip(move |window, cx| kit::Tooltip::view(why.clone(), window, cx))
                 })
-                .child(kit::tile(format::machine_icon(m), from, to, 20.))
+                .child(format::machine_badge(m, 20.))
                 .child(m.name.clone())
                 .when(on, |d| d.child(kit::icon("check", 12., theme.accent)))
         });
@@ -273,8 +272,7 @@ impl Root {
     fn run_card(&self, theme: &Theme, machine_id: &str, r: &Result<u64, String>, cx: &mut Context<Self>) -> AnyElement {
         let m = self.snapshot.machines.iter().find(|m| m.id == machine_id);
         let name = m.map(|m| m.name.clone()).unwrap_or_else(|| machine_id.to_string());
-        let (from, to) = m.map(format::machine_tile).unwrap_or(kit::tiles::OTHER);
-        let icon = m.map(format::machine_icon).unwrap_or("server");
+        let badge = m.map_or_else(|| kit::tile("server", kit::tiles::OTHER.0, kit::tiles::OTHER.1, 20.), |m| format::machine_badge(m, 20.));
         let op = r.as_ref().ok().and_then(|id| self.op(*id));
         // The header keeps the state short; a long why (an ssh error) goes under it, in full.
         let mut why_below: Option<String> = None;
@@ -337,7 +335,7 @@ impl Root {
                     .py(px(9.))
                     .border_b_1()
                     .border_color(theme.border_variant)
-                    .child(kit::tile(icon, from, to, 20.))
+                    .child(badge)
                     .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(name))
                     .child(div().flex_none().text_size(px(12.)).text_color(color).child(state))
                     .child(

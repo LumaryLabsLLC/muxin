@@ -100,7 +100,8 @@ enum Glyph {
     Icon(&'static str),
     /// An agent CLI's id ("claude", "shell", ...).
     Agent(String),
-    Machine(&'static str, (u32, u32)),
+    /// A machine's icon in its colors; `true` when the user chose them (shown in every style).
+    Machine(&'static str, (u32, u32), bool),
     /// A theme's background and accent.
     Swatch(u32, u32),
 }
@@ -427,7 +428,7 @@ impl Root {
         };
         let mut out = Vec::new();
         for m in &machines {
-            let mut head = Item::new(m.name.clone(), format::machine_subtitle(m).0, "Machine", Glyph::Machine(format::machine_icon(m), format::machine_tile(m)), Run::Go(Route::Machine(m.id.clone())));
+            let mut head = Item::new(m.name.clone(), format::machine_subtitle(m).0, "Machine", Glyph::Machine(format::machine_icon(m), format::machine_tile(m), m.color.is_some()), Run::Go(Route::Machine(m.id.clone())));
             head.group = Some(m.id.clone());
             out.push(head);
             if m.is_disconnected() {
@@ -630,7 +631,8 @@ impl Root {
                         let (name, (from, to)) = kit::agent_look(&agent);
                         kit::tile(name, from, to, 22.).into_any_element()
                     }
-                    Glyph::Machine(name, (from, to)) => kit::tile(name, from, to, 22.).into_any_element(),
+                    Glyph::Machine(name, (from, to), true) => kit::tile_colored(name, from, to, 22.).into_any_element(),
+                    Glyph::Machine(name, (from, to), false) => kit::tile(name, from, to, 22.).into_any_element(),
                     Glyph::Swatch(bg, accent) => div()
                         .size(px(22.))
                         .rounded(crate::ui::kit::corner(6.))

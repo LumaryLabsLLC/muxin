@@ -127,7 +127,7 @@ fn machine_choices(machines: &[&Machine], pick: &Pick) -> Vec<Item> {
                 Pick::Apply(r) => RecipeRun::Apply(r.clone(), m.id.clone()),
                 Pick::Components => RecipeRun::Components(m.id.clone()),
             };
-            Item::new(m.name.clone(), format::machine_subtitle(m).0, "", Glyph::Machine(format::machine_icon(m), format::machine_tile(m)), Run::Recipe(run))
+            Item::new(m.name.clone(), format::machine_subtitle(m).0, "", Glyph::Machine(format::machine_icon(m), format::machine_tile(m), m.color.is_some()), Run::Recipe(run))
         })
         .collect()
 }
@@ -226,6 +226,8 @@ mod tests {
             vm: None,
             direct_address: None,
             ignored_warnings: Vec::new(),
+            icon: None,
+            color: None,
         }
     }
 

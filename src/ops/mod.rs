@@ -401,6 +401,31 @@ impl Engine {
         Ok(())
     }
 
+    /// Gives a machine an icon or a color of its own (`Some(Some(id))`, one of
+    /// `config::MACHINE_ICONS` and `MACHINE_COLORS`), or the one Muxin picks
+    /// again (`Some(None)`). Saved in config.toml (`icon`, `color`); `None`
+    /// leaves that one as it is.
+    pub fn set_machine_look(self: &Arc<Self>, machine_id: &str, icon: Option<Option<&str>>, color: Option<Option<&str>>) -> Result<(), String> {
+        use crate::config::{MACHINE_COLORS, MACHINE_ICONS};
+        let known = |choice: Option<Option<&str>>, list: &[(&str, &str)], what: &str| match choice.flatten() {
+            Some(id) if !list.iter().any(|(x, _)| *x == id) => {
+                let ids: Vec<&str> = list.iter().map(|(x, _)| *x).collect();
+                Err(format!("\"{id}\" isn't one of Muxin's {what}: {}.", ids.join(", ")))
+            }
+            _ => Ok(()),
+        };
+        known(icon, MACHINE_ICONS, "icons")?;
+        known(color, MACHINE_COLORS, "colors")?;
+        let (spec, _) = self.machine(machine_id).ok_or("That machine isn't in config.toml anymore.")?;
+        let edit = |text: &str| inventory_edit::set_machine_look(text, &spec.id, icon, color);
+        match self.demo_world() {
+            Some(w) => w.edit_inventory(edit)?,
+            None => inventory_edit::edit_file(self.inventory_path(), edit)?,
+        }
+        self.reload_inventory_now();
+        Ok(())
+    }
+
     /// Gives a machine a new name in config.toml. Its id doesn't change, so
     /// its runners, sessions, favorites and history stay with it.
     pub fn rename_machine(self: &Arc<Self>, machine_id: &str, name: &str) -> Result<(), String> {

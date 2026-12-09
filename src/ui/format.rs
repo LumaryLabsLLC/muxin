@@ -57,7 +57,13 @@ pub fn has_desktop(m: &Machine) -> bool {
 }
 
 /// Gradient for a machine's icon tile, by OS.
+/// A machine's colors: the ones the user gave it, else its system's.
 pub fn machine_tile(m: &Machine) -> (u32, u32) {
+    m.color.as_deref().and_then(super::kit::tiles::chosen).unwrap_or_else(|| auto_machine_tile(m))
+}
+
+/// The colors Muxin gives a machine by itself (Color › Automatic).
+pub fn auto_machine_tile(m: &Machine) -> (u32, u32) {
     use super::kit::tiles;
     if m.cloud.as_ref().is_some_and(|c| c.provider == "digitalocean") {
         tiles::DIGITALOCEAN
@@ -149,7 +155,23 @@ fn short_os(v: &str) -> String {
     words.join(" ")
 }
 
+/// A machine's icon: the one the user gave it, else the one Muxin picks.
 pub fn machine_icon(m: &Machine) -> &'static str {
+    m.icon.as_deref().and_then(|i| crate::config::MACHINE_ICONS.iter().find(|(id, _)| *id == i)).map_or_else(|| auto_machine_icon(m), |(id, _)| id)
+}
+
+/// A machine's icon on its tile, where the machine itself is shown. A color
+/// the user gave it shows in every icon style, Minimal too.
+pub fn machine_badge(m: &Machine, size: f32) -> gpui::Div {
+    let (from, to) = machine_tile(m);
+    match m.color.is_some() {
+        true => super::kit::tile_colored(machine_icon(m), from, to, size),
+        false => super::kit::tile(machine_icon(m), from, to, size),
+    }
+}
+
+/// The icon Muxin picks for a machine by itself (Icon › Automatic).
+pub fn auto_machine_icon(m: &Machine) -> &'static str {
     if m.cloud.as_ref().is_some_and(|c| c.provider == "digitalocean") {
         return "brand-digitalocean";
     }
@@ -210,7 +232,62 @@ pub fn short_folder_in(path: &str, long: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_folder, short_folder_in, short_os};
+    use super::{auto_machine_icon, machine_icon, machine_tile, short_folder, short_folder_in, short_os};
+    use crate::fleet::model::Machine;
+
+    fn machine(name: &str, platform: &str) -> Machine {
+        Machine {
+            id: name.to_lowercase(),
+            name: name.into(),
+            host: name.to_lowercase(),
+            local: false,
+            platform: platform.into(),
+            kind: "other".into(),
+            status: "online".into(),
+            checking: false,
+            notes: None,
+            runner_ids: Vec::new(),
+            summary: Default::default(),
+            probe: None,
+            diagnostics: Vec::new(),
+            workspaces_allowed: true,
+            agents: Vec::new(),
+            agent_version: None,
+            sessions_error: None,
+            gh: None,
+            agent_hooks: None,
+            unreachable: None,
+            tailnet: None,
+            cloud: None,
+            displays: Vec::new(),
+            parent: None,
+            vm: None,
+            direct_address: None,
+            ignored_warnings: Vec::new(),
+            icon: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn a_machine_shows_the_icon_and_color_it_was_given_else_muxins() {
+        // Muxin's: a Linux box is a server, a Windows mini PC a desktop, a laptop a laptop.
+        assert_eq!(machine_icon(&machine("Beelink", "linux-x64")), "server");
+        assert_eq!(machine_icon(&machine("EVO-T2S", "windows-x64")), "monitor");
+        assert_eq!(machine_icon(&machine("Personal MacBook", "darwin-arm64")), "laptop");
+        let mut evo = machine("EVO-T2S", "windows-x64");
+        let windows = machine_tile(&evo);
+        evo.icon = Some("server".into());
+        evo.color = Some("green".into());
+        assert_eq!(machine_icon(&evo), "server");
+        assert_eq!(auto_machine_icon(&evo), "monitor");
+        assert_eq!(machine_tile(&evo), crate::ui::kit::tiles::chosen("green").unwrap());
+        assert_ne!(machine_tile(&evo), windows);
+        // One this Muxin doesn't know (a newer one's): its own again.
+        evo.icon = Some("rocket".into());
+        evo.color = Some("plaid".into());
+        assert_eq!((machine_icon(&evo), machine_tile(&evo)), ("monitor", windows));
+    }
 
     #[test]
     fn long_folders_are_cut_in_the_middle() {

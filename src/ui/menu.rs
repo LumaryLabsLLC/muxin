@@ -13,6 +13,8 @@ pub enum MenuTarget {
     Machine(String),
     /// A machine page's ··· menu: what isn't on the page (install a runner, remove it).
     MachineMore(String),
+    /// A machine's Icon and Color choices (its page's icon, clicked).
+    MachineLook(String),
     /// A runner, by id ("beelink/beelink-01").
     Runner(String),
     /// A queued or running job, by GitHub id.
@@ -110,6 +112,10 @@ enum Action {
     DeleteWorkspace(String),
     AddAccount,
     RenameMachine(String),
+    /// A machine's own icon or color (an id from config::MACHINE_ICONS or
+    /// MACHINE_COLORS), or Muxin's own again (`None`).
+    SetMachineIcon(String, Option<&'static str>),
+    SetMachineColor(String, Option<&'static str>),
     RenameSession(String),
     /// One of the session actions (sessions::actions), for a session.
     SessionAction(String, &'static str),
@@ -175,6 +181,27 @@ fn menu_width(items: &[Item]) -> f32 {
     items.iter().map(Item::width).fold(0., f32::max).clamp(200., 420.)
 }
 
+/// A machine's Icon and Color choices: Automatic (what Muxin picks for it)
+/// first, then the others, each drawn as the machine would look with it.
+fn look_items(m: &crate::fleet::model::Machine) -> Vec<Item> {
+    use super::format::{auto_machine_icon, auto_machine_tile, machine_icon, machine_tile};
+    use crate::config::{MACHINE_COLORS, MACHINE_ICONS};
+    let (icon_now, colors_now) = (machine_icon(m), machine_tile(m));
+    let pick = |label: &str, glyph, action| Item::Action { label: label.into(), glyph, action, danger: false };
+    let mut icons = vec![pick("Automatic", Glyph::Look(auto_machine_icon(m), colors_now, m.icon.is_none()), Action::SetMachineIcon(m.id.clone(), None))];
+    icons.extend(MACHINE_ICONS.iter().map(|&(id, name)| pick(name, Glyph::Look(id, colors_now, m.icon.as_deref() == Some(id)), Action::SetMachineIcon(m.id.clone(), Some(id)))));
+    let mut colors = vec![pick("Automatic", Glyph::Look(icon_now, auto_machine_tile(m), m.color.is_none()), Action::SetMachineColor(m.id.clone(), None))];
+    colors.extend(MACHINE_COLORS.iter().filter_map(|&(id, name)| {
+        let pair = kit::tiles::chosen(id)?;
+        Some(pick(name, Glyph::Look(icon_now, pair, m.color.as_deref() == Some(id)), Action::SetMachineColor(m.id.clone(), Some(id))))
+    }));
+    let named = |list: &[(&str, &str)], chosen: Option<&str>| chosen.and_then(|c| list.iter().find(|(id, _)| *id == c)).map_or("Automatic", |(_, name)| name).to_string();
+    vec![
+        Item::Submenu { label: "Icon".into(), value: Some(named(MACHINE_ICONS, m.icon.as_deref())), glyph: Glyph::Look(icon_now, colors_now, false), items: icons },
+        Item::Submenu { label: "Color".into(), value: Some(named(MACHINE_COLORS, m.color.as_deref())), glyph: Glyph::Icon("palette"), items: colors },
+    ]
+}
+
 /// Items under one row that opens them, each with the shorter label it has
 /// there (if any). One item stays a row of its own, as it is; a row whose
 /// items are all dimmed is dimmed.
@@ -203,6 +230,9 @@ enum Glyph {
     App(Option<std::path::PathBuf>, &'static str),
     /// The one picked (a plain check).
     Selected,
+    /// A machine's icon in these colors, as an Icon or Color choice would
+    /// show it; ringed when it's the one it has.
+    Look(&'static str, (u32, u32), bool),
     None,
 }
 
@@ -366,6 +396,7 @@ impl Root {
                 }
                 items.push(Item::Separator);
                 items.push(act("Rename…", "pencil", Action::RenameMachine(id.clone())));
+                items.extend(look_items(m));
                 if Root::is_favorite(cx, id) {
                     items.push(act("Remove from favorites", "star", Action::FavoriteMachine(id.clone(), false)));
                 } else {
@@ -407,6 +438,7 @@ impl Root {
                 items.push(Item::Action { label: label.into(), glyph: Glyph::Icon("trash-2"), action: Action::Remove(id.clone()), danger: true });
                 items
             }
+            MenuTarget::MachineLook(id) => s.machines.iter().find(|m| &m.id == id).map(look_items).unwrap_or_default(),
             MenuTarget::MachineMore(id) => {
                 let Some(m) = s.machines.iter().find(|m| &m.id == id) else { return Vec::new() };
                 let busy = s.operations.iter().any(|o| o.status == "running" && o.machine_id.as_deref() == Some(id.as_str()) && o.kind != "logs");
@@ -822,6 +854,8 @@ impl Root {
             Action::RemoveDisplay(machine, display) => self.remove_display(machine, display, window, cx),
             Action::SetDisplay(machine, display, size, scale) => self.set_display(machine, display, size, scale, window, cx),
             Action::RenameMachine(id) => self.show_rename(super::dialogs::RenameTarget::Machine(id), window, cx),
+            Action::SetMachineIcon(id, icon) => self.set_machine_look(&id, Some(icon), None, cx),
+            Action::SetMachineColor(id, color) => self.set_machine_look(&id, None, Some(color), cx),
             Action::RenameSession(id) => self.show_rename(super::dialogs::RenameTarget::Session(id), window, cx),
             Action::SessionAction(id, action) => self.run_session_action(&id, action, cx),
             Action::Handoff(id, agent) => self.handoff_session(&id, agent, None, false, window, cx),
@@ -1114,6 +1148,15 @@ fn menu_glyph(theme: &Theme, glyph: Glyph) -> AnyElement {
         Glyph::App(Some(png), _) => gpui::img(png.clone()).size(px(18.)).flex_none().into_any_element(),
         Glyph::App(None, name) => kit::color_tile(name, 18.).into_any_element(),
         Glyph::Selected => icon("check", 14., theme.accent).into_any_element(),
+        Glyph::Look(name, (from, to), picked) => div()
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .when(picked, |d| d.border_1().border_color(theme.accent))
+            .child(kit::tile_colored(name, from, to, 15.))
+            .into_any_element(),
         Glyph::None => div().into_any_element(),
     }
 }

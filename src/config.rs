@@ -327,7 +327,41 @@ pub struct MachineSpec {
     /// for a NAS whose small system volume is meant to be small.
     #[serde(default)]
     pub ignore_warnings: Vec<String>,
+    /// The icon it's shown with, in place of the one Muxin picks: one of
+    /// `MACHINE_ICONS` (`icon = "server"`).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Its color, in place of its system's: one of `MACHINE_COLORS`
+    /// (`color = "green"`).
+    #[serde(default)]
+    pub color: Option<String>,
 }
+
+/// The icons a machine can be given (`icon` in config.toml), with their names.
+pub const MACHINE_ICONS: &[(&str, &str)] = &[
+    ("server", "Server"),
+    ("monitor", "Desktop"),
+    ("laptop", "Laptop"),
+    ("hard-drive", "Drive"),
+    ("cpu", "Chip"),
+    ("box", "Box"),
+    ("network", "Network"),
+    ("terminal", "Terminal"),
+];
+
+/// The colors a machine can be given (`color` in config.toml), with their names.
+pub const MACHINE_COLORS: &[(&str, &str)] = &[
+    ("blue", "Blue"),
+    ("sky", "Sky"),
+    ("teal", "Teal"),
+    ("green", "Green"),
+    ("yellow", "Yellow"),
+    ("orange", "Orange"),
+    ("red", "Red"),
+    ("pink", "Pink"),
+    ("purple", "Purple"),
+    ("gray", "Gray"),
+];
 
 /// Where a cloud machine lives, as config.toml records it:
 /// `cloud = { provider = "digitalocean", id = 123, region = "nyc3", size = "s-2vcpu-4gb", price_hourly = 0.03571, created_at = "..." }`.

@@ -351,7 +351,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(div().when(offline, |d| d.opacity(0.55)).child(kit::tile(format::machine_icon(m), from, to, 36.)))
+                    .child(div().when(offline, |d| d.opacity(0.55)).child(format::machine_badge(m, 36.)))
                     // Its state beside its name; the line under them has the card's
                     // width (beside the state too, it hid what matters: "VM on Beac…").
                     .child(

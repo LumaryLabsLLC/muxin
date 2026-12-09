@@ -547,10 +547,9 @@ impl Render for BoxDialog {
                     .map(|m| {
                         let id = m.id.clone();
                         let ok = can_run(m);
-                        let (from, to) = super::format::machine_tile(m);
                         chip(SharedString::from(format!("bx-fm-{id}")), self.folder_machine.as_deref() == Some(id.as_str()), ok)
                             .pl(px(4.))
-                            .child(kit::tile(super::format::machine_icon(m), from, to, 18.))
+                            .child(super::format::machine_badge(m, 18.))
                             .child(m.name.clone())
                             .when(!ok, |d| d.child(div().text_size(px(11.)).child("no Docker")))
                             .when(ok, |d| {
@@ -628,10 +627,9 @@ impl Render for BoxDialog {
             machines.extend(s.machines.iter().filter(|m| m.status == "online" && !m.platform.starts_with("windows")).map(|m| {
                 let id = m.id.clone();
                 let ok = can_run(m);
-                let (from, to) = super::format::machine_tile(m);
                 chip(SharedString::from(format!("bx-m-{id}")), self.machine.as_deref() == Some(id.as_str()), ok)
                     .pl(px(4.))
-                    .child(kit::tile(super::format::machine_icon(m), from, to, 18.))
+                    .child(super::format::machine_badge(m, 18.))
                     .child(m.name.clone())
                     .when(!ok, |d| d.child(div().text_size(px(11.)).child("no Docker")))
                     .when(ok, |d| {

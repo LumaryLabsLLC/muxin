@@ -1053,6 +1053,8 @@ mod tests {
             vm: None,
             direct_address: None,
             ignored_warnings: Vec::new(),
+            icon: None,
+            color: None,
         }
     }
 

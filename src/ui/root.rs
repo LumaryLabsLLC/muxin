@@ -1861,6 +1861,15 @@ impl Root {
         }
     }
 
+    /// Gives a machine its own icon or color, or Muxin's again (see
+    /// Engine::set_machine_look).
+    pub(super) fn set_machine_look(&mut self, machine: &str, icon: Option<Option<&str>>, color: Option<Option<&str>>, cx: &mut Context<Self>) {
+        if let Err(e) = self.engine.set_machine_look(machine, icon, color) {
+            self.notify_user(e, true, cx);
+        }
+        cx.notify();
+    }
+
     /// Stops showing a machine's warning (by its code), or shows it again.
     pub(super) fn set_warning_ignored(&mut self, machine: &str, code: &str, ignored: bool, cx: &mut Context<Self>) {
         match self.engine.set_warning_ignored(machine, code, ignored) {
@@ -2918,7 +2927,6 @@ impl Root {
         let toggle_id = m.id.clone();
         // The shortcut takes the place of the toggle.
         let has_children = hint.is_none() && (has_sessions || !m.runner_ids.is_empty());
-        let (tile_from, tile_to) = format::machine_tile(m);
         let (subtitle, tone) = format::machine_subtitle_in(m, false);
         let tile = 30.;
         // The text column gets an explicit width: GPUI 0.2 only ellipsizes text
@@ -2950,7 +2958,7 @@ impl Root {
             .when(!selected, |d| d.hover(|st| st.bg(theme.ghost_hover)))
             // OS tile with a status badge in the corner.
             .child(
-                div().relative().flex_none().child(kit::tile(format::machine_icon(m), tile_from, tile_to, tile)).child(
+                div().relative().flex_none().child(format::machine_badge(m, tile)).child(
                     div()
                         .absolute()
                         .right(px(-4.))
@@ -3078,7 +3086,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (id, toggle_id) = (m.id.clone(), m.id.clone());
-        let (from, to) = format::machine_tile(m);
         let down = m.status != "online";
         // Down: one word ("Offline"), so the name keeps its room; the
         // machine's page says how long and why.
@@ -3114,7 +3121,7 @@ impl Root {
             .when(selected, |d| d.bg(theme.element_selected))
             .when(!selected, |d| d.hover(|st| st.bg(theme.ghost_hover)))
             .child(
-                div().relative().flex_none().child(kit::tile(format::machine_icon(m), from, to, 16.)).child(
+                div().relative().flex_none().child(format::machine_badge(m, 16.)).child(
                     div()
                         .absolute()
                         .right(px(-3.))

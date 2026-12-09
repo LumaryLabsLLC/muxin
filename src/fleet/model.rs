@@ -235,6 +235,12 @@ pub struct Machine {
     /// Warnings not shown for it, by code (config.toml's `ignore_warnings`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored_warnings: Vec<String>,
+    /// The icon the user gave it (one of `config::MACHINE_ICONS`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The color the user gave it (one of `config::MACHINE_COLORS`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// The machine another one runs on or is reached through, as Muxin worked it

@@ -70,7 +70,7 @@ impl Root {
                 .into_any_element()
         });
         let pid = parent.machine_id.clone();
-        let (from, to) = host.map(format::machine_tile).unwrap_or(kit::tiles::OVERVIEW);
+        let badge = host.map_or_else(|| kit::tile("server", kit::tiles::OVERVIEW.0, kit::tiles::OVERVIEW.1, 28.), |h| format::machine_badge(h, 28.));
         card(theme)
             .child(
                 div()
@@ -79,7 +79,7 @@ impl Root {
                     .gap(px(12.))
                     .px(px(14.))
                     .py(px(12.))
-                    .child(kit::tile(host.map(format::machine_icon).unwrap_or("server"), from, to, 28.))
+                    .child(badge)
                     .child(
                         div()
                             .flex()
@@ -118,7 +118,6 @@ impl Root {
             .enumerate()
             .map(|(i, g)| {
                 let parent = g.parent.as_ref().expect("filtered on parent");
-                let (from, to) = format::machine_tile(g);
                 let (subtitle, tone) = format::machine_subtitle_in(g, true);
                 let gid = g.id.clone();
                 div()
@@ -132,7 +131,7 @@ impl Root {
                     .cursor_pointer()
                     .hover(|st| st.bg(theme.ghost_hover))
                     .child(
-                        div().relative().flex_none().child(kit::tile(format::machine_icon(g), from, to, 28.)).child(
+                        div().relative().flex_none().child(format::machine_badge(g, 28.)).child(
                             div()
                                 .absolute()
                                 .right(px(-4.))

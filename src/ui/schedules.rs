@@ -192,8 +192,7 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .children(machine.as_ref().map(|x| {
-                let (from, to) = super::format::machine_tile(x);
-                kit::tile(super::format::machine_icon(x), from, to, 18.)
+                super::format::machine_badge(x, 18.)
             }))
             .child(section_title(theme, m.machine.clone(), Some(m.schedules.len())))
             .child(div().flex_1())

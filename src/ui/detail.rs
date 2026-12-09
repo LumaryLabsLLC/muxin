@@ -59,9 +59,18 @@ impl Root {
                     .flex()
                     .items_start()
                     .gap(px(12.))
+                    // Its icon: a click picks another, or another color.
                     .child({
-                        let (from, to) = format::machine_tile(&m);
-                        kit::tile(format::machine_icon(&m), from, to, 40.)
+                        let mid = m.id.clone();
+                        div()
+                            .id("machine-look")
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(10.))
+                            .hover(|d| d.opacity(0.8))
+                            .tooltip(|window, cx| kit::Tooltip::view("Pick its icon and color".into(), window, cx))
+                            .child(format::machine_badge(&m, 40.))
+                            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| this.open_menu(super::menu::MenuTarget::MachineLook(mid.clone()), e.position(), cx)))
                     })
                     .child(
                         div()
@@ -406,8 +415,7 @@ impl Root {
                     .px(px(14.))
                     .py(px(12.))
                     .child({
-                        let (from, to) = format::machine_tile(m);
-                        kit::tile(format::machine_icon(m), from, to, 28.)
+                        format::machine_badge(m, 28.)
                     })
                     .child(
                         div()

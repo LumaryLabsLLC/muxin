@@ -173,8 +173,18 @@ pub fn tile(icon_name: &str, from: u32, to: u32, size: f32) -> Div {
     tile_in(look(), icon_name, from, to, size)
 }
 
+/// `tile`, in its colors in every style, Minimal too: a machine's color the
+/// user chose shows wherever the machine does.
+pub fn tile_colored(icon_name: &str, from: u32, to: u32, size: f32) -> Div {
+    tile_with(look(), icon_name, from, to, size, true)
+}
+
 /// `tile`, in a given look (Settings shows each style this way).
 pub fn tile_in(look: Look, icon_name: &str, from: u32, to: u32, size: f32) -> Div {
+    tile_with(look, icon_name, from, to, size, false)
+}
+
+fn tile_with(look: Look, icon_name: &str, from: u32, to: u32, size: f32, colored: bool) -> Div {
     let glyph = glyph(look.style, icon_name);
     // In color on the page, a pair's lighter color reads on dark themes and
     // its deeper one on light themes; near-black brand colors use the text color.
@@ -186,7 +196,7 @@ pub fn tile_in(look: Look, icon_name: &str, from: u32, to: u32, size: f32) -> Di
         Backdrop::Solid => el.rounded(px(size * 0.27)).bg(base).child(icon(&glyph, size * 0.58, gpui::white())),
         Backdrop::Faint => el.rounded(px(size * 0.27)).bg(base.opacity(0.2)).child(icon(&glyph, size * 0.62, tone)),
         // A provider's logo keeps its color even in Minimal, so a droplet reads as one at a glance.
-        Backdrop::None => el.child(icon(&glyph, size * 0.86, if look.style.colored() || icon_name.starts_with("brand-") { tone } else { look.muted })),
+        Backdrop::None => el.child(icon(&glyph, size * 0.86, if colored || look.style.colored() || icon_name.starts_with("brand-") { tone } else { look.muted })),
     }
 }
 
@@ -216,6 +226,23 @@ pub mod tiles {
     pub const OTHER: (u32, u32) = (0xa7aebb, 0x5f6673);
     /// DigitalOcean's blue, for droplets.
     pub const DIGITALOCEAN: (u32, u32) = (0x4d9bff, 0x0069ff);
+
+    /// A color a machine can be given (`config::MACHINE_COLORS`), by its id.
+    pub fn chosen(id: &str) -> Option<(u32, u32)> {
+        Some(match id {
+            "blue" => (0x6cb6ff, 0x2f6fe4),
+            "sky" => (0x5ad2f4, 0x1f8fd6),
+            "teal" => (0x4be3b9, 0x14a083),
+            "green" => (0x6ee7a0, 0x1c9e55),
+            "yellow" => (0xffd84d, 0xe8a10c),
+            "orange" => (0xffb35c, 0xf0703f),
+            "red" => (0xff8080, 0xdc3b33),
+            "pink" => (0xff7aa8, 0xe0457b),
+            "purple" => (0x9d8cff, 0x5b47e0),
+            "gray" => (0xa7aebb, 0x5f6673),
+            _ => return None,
+        })
+    }
 }
 
 /// An icon's colors, by what it stands for, so a thing looks the same in
@@ -687,4 +714,17 @@ pub fn rows_of(items: Vec<gpui::AnyElement>, per_row: usize, gap: f32) -> Div {
         rows.push(div().flex().gap(px(gap)).children(row));
     }
     div().flex().flex_col().gap(px(gap)).children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_icon_and_color_a_machine_can_be_given_is_drawn_in_every_style() {
+        for (id, _) in crate::config::MACHINE_ICONS {
+            assert!(super::STYLED.contains(id), "{id} has no glyph in the icon styles");
+        }
+        for (id, _) in crate::config::MACHINE_COLORS {
+            assert!(super::tiles::chosen(id).is_some(), "{id} has no colors");
+        }
+    }
 }

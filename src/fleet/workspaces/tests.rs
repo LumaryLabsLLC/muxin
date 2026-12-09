@@ -98,6 +98,8 @@ fn machine(id: &str, platform: &str, cpu: f64, working: usize, disk_free: u64, a
         vm: None,
         direct_address: None,
         ignored_warnings: Vec::new(),
+        icon: None,
+        color: None,
     }
 }
 

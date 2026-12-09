@@ -201,6 +201,9 @@ pub fn build(input: &Inputs) -> Snapshot {
             vm: spec.vm.clone(),
             direct_address: spec.direct_address.clone().filter(|a| !a.trim().is_empty()),
             ignored_warnings: spec.ignore_warnings.clone(),
+            // Only ones this Muxin knows: a newer one's choice is left to it.
+            icon: spec.icon.clone().filter(|i| crate::config::MACHINE_ICONS.iter().any(|(id, _)| id == i)),
+            color: spec.color.clone().filter(|c| crate::config::MACHINE_COLORS.iter().any(|(id, _)| id == c)),
             tailnet: device.cloned(),
             cloud: spec.cloud.as_ref().map(|c| {
                 use crate::cloud::usage;

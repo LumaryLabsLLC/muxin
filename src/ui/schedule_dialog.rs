@@ -185,10 +185,9 @@ impl Render for ScheduleDialog {
             .filter(|m| m.status == "online")
             .map(|m| {
                 let id = m.id.clone();
-                let (from, to) = super::format::machine_tile(m);
                 base(SharedString::from(format!("sd-m-{id}")), self.machine.as_deref() == Some(id.as_str()))
                     .pl(px(4.))
-                    .child(kit::tile(super::format::machine_icon(m), from, to, 18.))
+                    .child(super::format::machine_badge(m, 18.))
                     .child(m.name.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.machine = Some(id.clone());

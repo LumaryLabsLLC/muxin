@@ -336,6 +336,25 @@ pub fn set_warning_ignored(text: &str, machine_id: &str, code: &str, ignored: bo
     finish(doc)
 }
 
+/// Gives a machine its own icon or color (`Some(Some(id))`), or the one Muxin
+/// picks again (`Some(None)`, which removes the key). `None` leaves it as it is.
+pub fn set_machine_look(text: &str, machine_id: &str, icon: Option<Option<&str>>, color: Option<Option<&str>>) -> Result<String, String> {
+    let mut doc = parse(text)?;
+    let machines = machines_mut(&mut doc)?;
+    let index = find_machine(machines, machine_id)?;
+    let table = machines.get_mut(index).ok_or("Machine not found.")?;
+    for (key, choice) in [("icon", icon), ("color", color)] {
+        match choice {
+            Some(Some(id)) => table[key] = value(id),
+            Some(None) => {
+                table.remove(key);
+            }
+            None => {}
+        }
+    }
+    finish(doc)
+}
+
 /// Puts the `[[machine]]` tables in this order, by id (tables it doesn't
 /// name keep their order, after it). Comments above a machine go with it;
 /// the file's header stays at the top, and lines right under a table (a
@@ -524,6 +543,22 @@ mod workspace_tests {
         assert_eq!(Inventory::parse(&again).unwrap().machines[0].ignore_warnings, ["reboot-required", "low-disk"]);
         let back = set_warning_ignored(&set_warning_ignored(&again, "nas", "low-disk", false).unwrap(), "nas", "reboot-required", false).unwrap();
         assert!(!back.contains("ignore_warnings"), "{back}");
+    }
+
+    #[test]
+    fn a_machine_gets_its_own_icon_and_color_and_muxins_again() {
+        let text = "[[machine]]\nname = \"EVO\" # the mini PC\nhost = \"evo\"\n";
+        let both = set_machine_look(text, "evo", Some(Some("server")), Some(Some("green"))).unwrap();
+        let spec = &Inventory::parse(&both).unwrap().machines[0];
+        assert_eq!((spec.icon.as_deref(), spec.color.as_deref()), (Some("server"), Some("green")));
+        assert!(both.contains("# the mini PC"), "{both}");
+        // One at a time: the other stays.
+        let icon = set_machine_look(&both, "evo", Some(Some("cpu")), None).unwrap();
+        let spec = &Inventory::parse(&icon).unwrap().machines[0];
+        assert_eq!((spec.icon.as_deref(), spec.color.as_deref()), (Some("cpu"), Some("green")));
+        let back = set_machine_look(&icon, "evo", Some(None), Some(None)).unwrap();
+        assert!(!back.contains("icon") && !back.contains("color"), "{back}");
+        assert!(set_machine_look(text, "nope", Some(Some("server")), None).is_err());
     }
 }
 

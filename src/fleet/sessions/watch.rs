@@ -716,13 +716,13 @@ impl Engine {
                 w.next_read = now + READ_EVERY;
             } else {
                 match self.github().pull_read(&self.settings().github, &repo, number).await {
-                Ok(read) if !subject.branch.is_empty() && read.head != subject.branch => w.stop("its branch isn't the pull request's", now),
-                Ok(read) => w.read_ok(diff(w.seen.as_ref(), &read, now), now),
-                Err(_) => {
-                    // Not what GitHub said: its message can carry addresses and names.
-                    tracing::debug!("a watched pull request couldn't be read");
-                    w.read_failed(now);
-                }
+                    Ok(read) if !subject.branch.is_empty() && read.head != subject.branch => w.stop("its branch isn't the pull request's", now),
+                    Ok(read) => w.read_ok(diff(w.seen.as_ref(), &read, now), now),
+                    Err(_) => {
+                        // Not what GitHub said: its message can carry addresses and names.
+                        tracing::debug!("a watched pull request couldn't be read");
+                        w.read_failed(now);
+                    }
                 }
             }
         }

@@ -47,6 +47,9 @@ pub enum MenuTarget {
     JoinedDesktop(String),
     /// The snippets to type into a session's terminal.
     Snippets(String),
+    /// The machines whose desktop could open as another tab (the desktop
+    /// tabs' +).
+    OpenDesktop,
 }
 
 pub struct ContextMenu {
@@ -233,6 +236,9 @@ enum Glyph {
     /// A machine's icon in these colors, as an Icon or Color choice would
     /// show it; ringed when it's the one it has.
     Look(&'static str, (u32, u32), bool),
+    /// A machine's icon and colors as it's shown (format::machine_badge):
+    /// colored in every icon style when the user chose its color.
+    Machine(&'static str, (u32, u32), bool),
     None,
 }
 
@@ -739,6 +745,24 @@ impl Root {
                 }
                 items
             }
+            MenuTarget::OpenDesktop => {
+                // In the sidebar's order; dimmed while the machine is down.
+                let mut items: Vec<Item> = Root::machine_order(s, cx)
+                    .into_iter()
+                    .filter(|m| Root::desktop_to_open(m, cx))
+                    .map(|m| {
+                        let glyph = Glyph::Machine(super::format::machine_icon(m), super::format::machine_tile(m), m.color.is_some());
+                        match m.is_down() {
+                            true => Item::Off { label: m.name.clone(), glyph },
+                            false => Item::Action { label: m.name.clone(), glyph, action: Action::ShowDesktop(m.id.clone()), danger: false },
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(Item::Note("Every desktop is open.".into()));
+                }
+                items
+            }
             MenuTarget::Repo(name) => {
                 let favorite = self.gh_is_favorite(name);
                 vec![
@@ -1157,6 +1181,8 @@ fn menu_glyph(theme: &Theme, glyph: Glyph) -> AnyElement {
             .when(picked, |d| d.border_1().border_color(theme.accent))
             .child(kit::tile_colored(name, from, to, 15.))
             .into_any_element(),
+        Glyph::Machine(name, (from, to), true) => kit::tile_colored(name, from, to, 18.).into_any_element(),
+        Glyph::Machine(name, (from, to), false) => kit::tile(name, from, to, 18.).into_any_element(),
         Glyph::None => div().into_any_element(),
     }
 }

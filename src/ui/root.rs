@@ -66,6 +66,8 @@ actions!(
         PreviousSession,
         NextAgent,
         PreviousAgent,
+        NextDesktop,
+        PreviousDesktop,
         GoToSession1,
         GoToSession2,
         GoToSession3,
@@ -182,6 +184,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Previous Session", PreviousSession),
                 MenuItem::action("Next Agent", NextAgent),
                 MenuItem::action("Previous Agent", PreviousAgent),
+                MenuItem::action("Next Desktop", NextDesktop),
+                MenuItem::action("Previous Desktop", PreviousDesktop),
                 MenuItem::separator(),
                 MenuItem::action("Zoom Pane", ZoomPane),
                 MenuItem::action("Close Pane", ClosePane),
@@ -3569,6 +3573,30 @@ impl Root {
         }
         // Without the sidebar, the macOS window buttons sit on this bar.
         let traffic_lights = self.sidebar_hidden && cfg!(target_os = "macos") && !window.is_fullscreen();
+        // A desktop's page without the sidebar: its tabs take the title's place.
+        let tabs = match &self.route {
+            Route::Desktop(id) if self.sidebar_hidden && cx.global::<super::theme::Appearance>().desktop_tabs => {
+                // What the rest of the bar takes, about: its padding, the
+                // sidebar button, Back and Forward, the gaps, + and Add machine,
+                // and the window's own buttons where Muxin draws them.
+                let buttons = if super::frame::window_buttons(window, cx).is_some() { 140. } else { 0. };
+                let taken = if traffic_lights { 86. } else { 16. } + 16. + 28. + 58. + 40. + 32. + 130. + buttons;
+                let room = f32::from(window.viewport_size().width) - taken;
+                let id = id.clone();
+                Some(self.desktop_tabs(&id, room, &theme, cx))
+            }
+            _ => None,
+        };
+        let breadcrumb = tabs.is_none().then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w(px(0.))
+                .text_size(px(13.5))
+                .when_some(section, |d, sec| d.child(div().text_color(theme.text_placeholder).child(sec)).child(div().text_color(theme.text_placeholder).child("›")))
+                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(title))
+        });
         div()
             .id("toolbar")
             .flex()
@@ -3605,18 +3633,8 @@ impl Root {
                             .on_click(cx.listener(|this, _, window, cx| this.go_forward(&GoForward, window, cx))),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w(px(0.))
-                    .text_size(px(13.5))
-                    .when_some(section, |d, sec| {
-                        d.child(div().text_color(theme.text_placeholder).child(sec)).child(div().text_color(theme.text_placeholder).child("›"))
-                    })
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(title)),
-            )
+            .children(breadcrumb)
+            .children(tabs)
             .child(div().flex_1())
             // GitHub and the machine checks run by themselves; ⇧⌘R, ⌘R and the menu still force them.
             .child(
@@ -3727,6 +3745,143 @@ impl Root {
             .child(super::desktop::toolbar_with_menu(&view, extra, Some(menu), cx))
             .child(div().flex_1().min_h(px(0.)).child(view))
             .into_any_element()
+    }
+
+    /// The open desktops (each under its machine in the sidebar), in the
+    /// sidebar's order.
+    pub(super) fn open_desktops<'a>(s: &'a Snapshot, cx: &App) -> Vec<&'a Machine> {
+        let open = &cx.global::<super::theme::Appearance>().desktops;
+        Self::machine_order(s, cx).into_iter().filter(|m| open.contains(&m.id)).collect()
+    }
+
+    /// A machine whose desktop could open as another tab: it has one, it
+    /// isn't this computer, and it isn't open yet (here or in a window).
+    pub(super) fn desktop_to_open(m: &Machine, cx: &App) -> bool {
+        let a = cx.global::<super::theme::Appearance>();
+        format::has_desktop(m) && !m.local && !a.desktops.contains(&m.id) && !a.desktop_windows.contains(&m.id)
+    }
+
+    /// The next (or previous) open desktop, going round; from another page,
+    /// the first (or last) one.
+    fn step_desktop(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = Self::open_desktops(&self.snapshot, cx).into_iter().map(|m| m.id.clone()).collect();
+        let at = match &self.route {
+            Route::Desktop(id) => ids.iter().position(|x| x == id),
+            _ => None,
+        };
+        if let Some(id) = step_round(&ids, at, step).cloned() {
+            self.navigate(Route::Desktop(id), window, cx);
+        }
+    }
+
+    /// The open desktops as tabs, in place of the title on a desktop's page
+    /// while the sidebar is hidden: a click shows one (they all keep
+    /// streaming, so it's at once, on the monitor it showed), × or a middle
+    /// click closes it, and + opens another machine's. `room` is about the
+    /// width they have.
+    fn desktop_tabs(&self, shown: &str, room: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let open: Vec<(String, String, gpui::Div)> = Self::open_desktops(&self.snapshot, cx).into_iter().map(|m| (m.id.clone(), m.name.clone(), format::machine_badge(m, 16.))).collect();
+        let more = self.snapshot.machines.iter().any(|m| Self::desktop_to_open(m, cx));
+        // Each tab's name, cut to its share of the room (its icon, ×
+        // and padding take about 56).
+        let share = (room / open.len().max(1) as f32).min(240.);
+        let chars = (((share - 56.) / (12.5 * 0.62)) as usize).max(4);
+        let tabs: Vec<AnyElement> = open
+            .into_iter()
+            .map(|(id, name, badge)| {
+                let on = id == shown;
+                let label = ellipsize(&name, chars);
+                let cut = label != name;
+                let (go, close, middle, menu_id) = (id.clone(), id.clone(), id.clone(), id.clone());
+                div()
+                    .id(SharedString::from(format!("desktop-tab-{id}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .pl(px(6.))
+                    .pr(px(4.))
+                    .rounded(crate::ui::kit::corner(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .whitespace_nowrap()
+                    .when(on, |d| d.bg(theme.element_selected).text_color(theme.text))
+                    .when(!on, |d| d.text_color(theme.text_muted).hover(|st| st.bg(theme.ghost_hover)))
+                    .when(cut, |d| d.tooltip(move |window, cx| kit::Tooltip::view(name.clone().into(), window, cx)))
+                    .child(badge)
+                    .child(label)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("desktop-tab-x-{id}")))
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(crate::ui::kit::corner(4.))
+                            // Always there (only on hover, it went unseen).
+                            .hover(|st| st.bg(theme.ghost_hover))
+                            .tooltip(|window, cx| kit::Tooltip::view("Close the desktop".into(), window, cx))
+                            .child(icon("x", 12., theme.text_placeholder))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_desktop_tab(&close, window, cx)
+                            })),
+                    )
+                    .on_mouse_down(MouseButton::Right, super::menu::on_right_click(move || super::menu::MenuTarget::Machine(menu_id.clone()), cx))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close_desktop_tab(&middle, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.route != Route::Desktop(go.clone()) {
+                            this.navigate(Route::Desktop(go.clone()), window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("desktop-tabs")
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .min_w(px(0.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("desktop-tabs-strip")
+                    .flex()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(crate::ui::kit::corner(8.))
+                    .bg(theme.element)
+                    .children(tabs),
+            )
+            .when(more, |d| {
+                d.child(
+                    Button::icon_only("desktop-tab-add", "plus")
+                        .tooltip("Open another machine's desktop")
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.open_menu(super::menu::MenuTarget::OpenDesktop, e.position(), cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Closes a desktop from its tab. The one on screen gives way to the tab
+    /// beside it (the next, else the one before), so the tabs stay; the last
+    /// one goes to its machine's page.
+    fn close_desktop_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let beside = match &self.route {
+            Route::Desktop(shown) if shown == id => {
+                let ids: Vec<String> = Self::open_desktops(&self.snapshot, cx).into_iter().map(|m| m.id.clone()).collect();
+                ids.iter().position(|x| x == id).and_then(|at| ids.get(at + 1).or_else(|| at.checked_sub(1).and_then(|i| ids.get(i)))).cloned()
+            }
+            _ => None,
+        };
+        if let Some(next) = beside {
+            self.navigate(Route::Desktop(next), window, cx);
+        }
+        self.close_desktop(id, window, cx);
     }
 
     /// Lists a machine's desktop in the sidebar, under the machine.
@@ -4259,6 +4414,8 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &PreviousSession, window, cx| this.step_session(-1, false, window, cx)))
             .on_action(cx.listener(|this, _: &NextAgent, window, cx| this.step_session(1, true, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousAgent, window, cx| this.step_session(-1, true, window, cx)))
+            .on_action(cx.listener(|this, _: &NextDesktop, window, cx| this.step_desktop(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousDesktop, window, cx| this.step_desktop(-1, window, cx)))
             .on_action(cx.listener(|this, _: &GoToSession1, window, cx| this.go_to_session(1, window, cx)))
             .on_action(cx.listener(|this, _: &GoToSession2, window, cx| this.go_to_session(2, window, cx)))
             .on_action(cx.listener(|this, _: &GoToSession3, window, cx| this.go_to_session(3, window, cx)))
@@ -4406,6 +4563,17 @@ pub(super) fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
 }
 
+/// The item `step` away from `at`, going round; with no `at`, the first
+/// (going forward) or the last.
+fn step_round<T>(items: &[T], at: Option<usize>, step: isize) -> Option<&T> {
+    match at {
+        _ if items.is_empty() => None,
+        Some(i) => items.get((i as isize + step).rem_euclid(items.len() as isize) as usize),
+        None if step > 0 => items.first(),
+        None => items.last(),
+    }
+}
+
 /// A tooltip with its shortcut, when it has one: "Back  ⌘[".
 fn tip(text: &str, keys: &str) -> String {
     if keys.is_empty() { text.to_string() } else { format!("{text}  {keys}") }
@@ -4511,4 +4679,21 @@ fn tree_row(theme: &Theme, row: AnyElement, indent: f32, rails: &[usize], elbow:
                 .into_any_element()
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_round;
+
+    #[test]
+    fn steps_round() {
+        let ids = ["a", "b", "c"];
+        assert_eq!(step_round(&ids, Some(0), 1), Some(&"b"));
+        assert_eq!(step_round(&ids, Some(2), 1), Some(&"a"));
+        assert_eq!(step_round(&ids, Some(0), -1), Some(&"c"));
+        assert_eq!(step_round(&ids, None, 1), Some(&"a"));
+        assert_eq!(step_round(&ids, None, -1), Some(&"c"));
+        assert_eq!(step_round::<&str>(&[], None, 1), None);
+        assert_eq!(step_round(&["only"], Some(0), 1), Some(&"only"));
+    }
 }

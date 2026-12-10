@@ -1062,8 +1062,12 @@ impl SettingsPage {
 
     /// A machine's desktop: whether this computer's own shortcuts go to it
     /// while it has the keyboard (crate::capture).
-    fn desktop_section(&self, theme: &Theme) -> impl IntoElement {
+    fn desktop_section(&self, theme: &Theme, cx: &App) -> impl IntoElement {
         let on = self.engine.settings().desktop_shortcuts;
+        let tabs = cx.global::<Appearance>().desktop_tabs;
+        let keys = |id: &str| super::shortcuts::label_for(cx, id);
+        let (next, previous) = (keys("next-desktop"), keys("previous-desktop"));
+        let switch = (!next.is_empty() && !previous.is_empty()).then(|| format!("{next} and {previous} go to the next and previous one."));
         let release = super::desktop_keys::release_key_label();
         let examples = super::desktop_keys::examples();
         // (Short lines: text here doesn't wrap.)
@@ -1090,7 +1094,15 @@ impl SettingsPage {
                     }))
                     .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child(format!("While a desktop has the keyboard, {examples} go to it.")))
                     .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child(format!("{release} by themselves gives them back, and takes them again.")))
-                    .children(permission.map(|p| div().text_size(px(11.5)).text_color(theme.text_muted).child(p))),
+                    .children(permission.map(|p| div().text_size(px(11.5)).text_color(theme.text_muted).child(p)))
+                    .child(div().h(px(6.)))
+                    .child(kit::checkbox(theme, "desktop-tabs", tabs, "Tabs for your desktops when the sidebar is hidden", move |on, _, cx| {
+                        let on = *on;
+                        theme_mod::remember(cx, |a| a.desktop_tabs = on);
+                        cx.refresh_windows();
+                    }))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Each open desktop gets a tab in the bar above it."))
+                    .children(switch.map(|s| div().text_size(px(11.5)).text_color(theme.text_placeholder).child(s))),
             )
     }
 
@@ -1456,7 +1468,7 @@ impl Render for SettingsPage {
                 .child(self.shell_section(&theme, cx))
                 .child(self.agents_section(&theme, cx))
                 .child(self.clipboard_section(&theme))
-                .child(self.desktop_section(&theme))
+                .child(self.desktop_section(&theme, cx))
                 .child(self.tray_section(&theme, cx))
                 .child(self.editor_section(&theme))
                 .child(self.code_folders_section(&theme, cx))

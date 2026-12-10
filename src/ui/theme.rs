@@ -170,6 +170,10 @@ pub struct Appearance {
     /// The sidebar lists machines and their desktops, not their sessions:
     /// for when Muxin is the way to their screens.
     pub sidebar_desktops_only: bool,
+    /// While the sidebar is hidden, a desktop's page has a tab for each open
+    /// desktop in its toolbar, to switch between them. On unless turned off
+    /// in Settings.
+    pub desktop_tabs: bool,
     /// Terminals split into panes, each layout as text (see panes.rs).
     pub panes: Vec<String>,
     /// Favorite machines, with a star: first in the sidebar (so ⌘1, ⌘2, …)
@@ -222,6 +226,7 @@ impl Default for Appearance {
             folded_machines: Vec::new(),
             fitted_screens: Vec::new(),
             sidebar_desktops_only: false,
+            desktop_tabs: true,
             panes: Vec::new(),
             favorite_machines: Vec::new(),
             machines_ordered: false,

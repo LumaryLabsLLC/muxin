@@ -8,7 +8,7 @@ use gpui::{App, KeyBinding, Keystroke};
 use super::root::{
     AddMachine, CheckNow, ClosePane, CommandPalette, EndSession, FocusFilter, GoBack, GoForward, GoToMachine1, GoToMachine2, GoToMachine3, GoToMachine4, GoToMachine5,
     GoToMachine6, GoToMachine7, GoToMachine8, GoToMachine9, GoToSession1, GoToSession2, GoToSession3, GoToSession4, GoToSession5, GoToSession6, GoToSession7,
-    GoToSession8, GoToSession9, NewSession, NextAgent, NextPane, NextSession, OpenSettings, PreviousAgent, PreviousPane, PreviousSession, RenameShown, ShowGithub,
+    GoToSession8, GoToSession9, NewSession, NextAgent, NextDesktop, NextPane, NextSession, OpenSettings, PreviousAgent, PreviousDesktop, PreviousPane, PreviousSession, RenameShown, ShowGithub,
     ShowJobs, ShowRun, ShowSchedules, ShowUsage, ShowOverview, ShowWorkspaces, ShowBoxes, SplitDown, SplitRight, SyncGitHub, QuickOpen, ToggleActivity, ToggleSidebar,
     ZoomPane,
 };
@@ -63,6 +63,9 @@ pub const ALL: &[Shortcut] = &[
     shortcut!("previous-session", "Previous session", "secondary-shift-[", PreviousSession),
     shortcut!("next-agent", "Next agent (not shells)", "", NextAgent),
     shortcut!("previous-agent", "Previous agent", "", PreviousAgent),
+    // Not Ctrl elsewhere: a desktop sends Muxin's Ctrl shortcuts to the machine.
+    shortcut!("next-desktop", "Next desktop", page("ctrl-cmd-right", "alt-pagedown"), NextDesktop),
+    shortcut!("previous-desktop", "Previous desktop", page("ctrl-cmd-left", "alt-pageup"), PreviousDesktop),
     shortcut!("rename", "Rename the machine or session on screen", "", RenameShown),
     shortcut!("end-session", "End the session on screen", "", EndSession),
     shortcut!("filter", "Search machines and sessions", "secondary-f", FocusFilter),

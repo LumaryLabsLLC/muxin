@@ -318,6 +318,7 @@ pub fn agent_look(agent: &str) -> (&'static str, (u32, u32)) {
         "qwen" => ("agent-qwen", (0x6f69f7, 0x4532c9)),
         "droid" => ("agent-droid", (0xec7a3a, 0xd15010)),
         "kimi" => ("agent-kimi", (0x2b8cff, 0x1060d6)),
+        "freehand" => ("agent-freehand", (0x14a0a0, 0x0c7373)),
         "shell" => ("terminal", (0x8f95ff, 0x5057e0)),
         _ => ("bot", (0xa7aebb, 0x5f6673)),
     }

@@ -284,6 +284,11 @@ struct RawPull {
     deletions: u32,
     #[serde(default)]
     changed_files: u32,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    merged_at: Option<String>,
 }
 
 /// A pull request in a list, as `branch_pull` finds it.
@@ -307,6 +312,34 @@ pub struct BranchPull {
     pub state: String,
     pub url: String,
     pub checks: Checks,
+}
+
+/// A review or a comment on a pull request's code, without its text: who said
+/// it, where, and how GitHub relates them to the repository (`association`:
+/// OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Said {
+    pub id: u64,
+    pub author: String,
+    pub association: String,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    /// A review's verdict ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", ...); empty for a comment.
+    pub state: String,
+}
+
+/// What a watch of a pull request reads each time (see fleet::sessions::watch).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PullRead {
+    /// "open", "draft", "merged" or "closed".
+    pub state: String,
+    /// None while GitHub is still working it out.
+    pub mergeable: Option<bool>,
+    /// The branch it comes from.
+    pub head: String,
+    pub checks: Checks,
+    pub comments: Vec<Said>,
+    pub reviews: Vec<Said>,
 }
 
 /// Check runs, counted: passed, failed (by name) and still going.
@@ -345,8 +378,51 @@ fn query_value(s: &str) -> String {
 
 #[derive(Deserialize)]
 struct RawReview {
+    #[serde(default)]
+    id: u64,
     user: Option<RawLogin>,
     state: String,
+    #[serde(default)]
+    author_association: String,
+}
+
+/// How long what GitHub said about a person's permission is believed.
+const WRITER_FRESH: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What an answer about a person's permission says: whether they can write.
+/// None when GitHub didn't answer. A token without push access to the
+/// repository (a pull request from a fork) gets 403 or 404 for every
+/// question: that is "no", and it is remembered like any answer.
+fn writer_verdict(answer: Result<RawPermission, super::ApiError>) -> Option<bool> {
+    match answer {
+        Ok(p) => Some(matches!(p.permission.as_str(), "admin" | "maintain" | "write")),
+        Err(e) if e.status.is_some_and(|s| s.as_u16() == 403 || s.as_u16() == 404) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// An answer counts only while it is fresh, and only when it says yes.
+fn may_write(entry: Option<&(std::time::Instant, bool)>, now: std::time::Instant) -> bool {
+    entry.is_some_and(|(at, writes)| now.duration_since(*at) < WRITER_FRESH && *writes)
+}
+
+#[derive(Deserialize)]
+struct RawPermission {
+    #[serde(default)]
+    permission: String,
+}
+
+/// A comment on a pull request's code. Its text is left out on purpose: a
+/// watch only says who commented where.
+#[derive(Deserialize)]
+struct RawReviewComment {
+    id: u64,
+    user: Option<RawLogin>,
+    #[serde(default)]
+    author_association: String,
+    path: Option<String>,
+    line: Option<u32>,
+    original_line: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +657,80 @@ impl Client {
         })
     }
 
+    /// A pull request as a watch needs it: its state, whether it merges, its
+    /// checks, and the reviews and comments on its code, never their text. The
+    /// requests are the same every time, so GitHub answers "not modified" (which
+    /// costs no rate limit) while nothing changed.
+    ///
+    /// Only people who can write to the repository keep their `association`: a
+    /// member or collaborator who can only read gets "READ", so a watch never
+    /// wakes an agent for them.
+    pub async fn pull_read(&self, settings: &GitHubSettings, full_name: &str, number: u64) -> Result<PullRead, String> {
+        self.configure(settings);
+        let p: RawPull = self.get(&format!("/repos/{full_name}/pulls/{number}")).await.map_err(|e| e.message)?;
+        let state = match (&p.merged_at, p.state.as_str(), p.draft) {
+            (Some(_), _, _) => "merged",
+            (None, "closed", _) => "closed",
+            (None, _, true) => "draft",
+            _ => "open",
+        };
+        let checks_path = format!("/repos/{full_name}/commits/{}/check-runs?per_page=100", p.head.sha);
+        let reviews_path = format!("/repos/{full_name}/pulls/{number}/reviews?per_page=100");
+        let comments_path = format!("/repos/{full_name}/pulls/{number}/comments?per_page=100");
+        let (runs, reviews, comments) = futures::join!(self.get::<RawCheckRuns>(&checks_path), self.get_all::<Vec<RawReview>>(&reviews_path, 3), self.get_all::<Vec<RawReviewComment>>(&comments_path, 3));
+        // Without its checks or its comments it would read as "nothing new": better to say it failed.
+        let runs = runs.map_err(|e| e.message)?;
+        let reviews = reviews.map_err(|e| e.message)?;
+        let comments = comments.map_err(|e| e.message)?;
+        let mut reviews: Vec<Said> = reviews
+            .into_iter()
+            .flatten()
+            .map(|r| Said { id: r.id, author: r.user.map(|u| u.login).unwrap_or_default(), association: r.author_association, path: None, line: None, state: r.state })
+            .collect();
+        let mut comments: Vec<Said> = comments
+            .into_iter()
+            .flatten()
+            .map(|c| Said { id: c.id, author: c.user.map(|u| u.login).unwrap_or_default(), association: c.author_association, path: c.path, line: c.line.or(c.original_line), state: String::new() })
+            .collect();
+        self.confirm_writers(full_name, reviews.iter_mut().chain(comments.iter_mut())).await;
+        Ok(PullRead { state: state.into(), mergeable: p.mergeable, head: p.head.name, checks: checks_of(runs.check_runs), reviews, comments })
+    }
+
+    /// GitHub's "member" and "collaborator" include people who can only read
+    /// the repository. For those, asks what they can do there (once an hour
+    /// per person) and downgrades the others to "READ". When it can't tell, or
+    /// the answer is older than an hour, the answer is no.
+    async fn confirm_writers(&self, full_name: &str, said: impl Iterator<Item = &mut Said>) {
+        let mut doubtful: Vec<&mut Said> = said.filter(|s| matches!(s.association.as_str(), "MEMBER" | "COLLABORATOR")).collect();
+        let mut asked: Vec<String> = Vec::new();
+        for s in doubtful.iter().filter(|s| !s.author.is_empty()) {
+            let known = self.writers.lock().unwrap().get(&(full_name.to_string(), s.author.clone())).is_some_and(|(at, _)| at.elapsed() < WRITER_FRESH);
+            if !known && !asked.contains(&s.author) {
+                asked.push(s.author.clone());
+            }
+        }
+        for login in asked {
+            let path = format!("/repos/{full_name}/collaborators/{}/permission", query_value(&login));
+            let key = (full_name.to_string(), login);
+            match writer_verdict(self.get::<RawPermission>(&path).await) {
+                Some(writes) => {
+                    self.writers.lock().unwrap().insert(key, (std::time::Instant::now(), writes));
+                }
+                // GitHub didn't answer: what was known is dropped, so it asks again next time, and meanwhile it's no.
+                None => {
+                    self.writers.lock().unwrap().remove(&key);
+                }
+            }
+        }
+        let known = self.writers.lock().unwrap();
+        for s in doubtful.iter_mut() {
+            let entry = known.get(&(full_name.to_string(), s.author.clone()));
+            if s.author.is_empty() || !may_write(entry, std::time::Instant::now()) {
+                s.association = "READ".into();
+            }
+        }
+    }
+
     /// The pull request for a branch of a repository (the newest, open or not),
     /// with its checks; None when the branch has none. A fork's branch usually
     /// has its pull request on the repository it was forked from.
@@ -641,6 +791,52 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_or_unknown_permission_is_not_write_access() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let old = now - WRITER_FRESH - Duration::from_secs(1);
+        assert!(may_write(Some(&(now, true)), now));
+        assert!(!may_write(Some(&(old, true)), now), "an hour old: asked again, meanwhile no");
+        assert!(!may_write(Some(&(now, false)), now));
+        assert!(!may_write(None, now));
+    }
+
+    #[test]
+    fn what_github_says_of_a_permission() {
+        let answer = |permission: &str| Ok(RawPermission { permission: permission.into() });
+        for yes in ["admin", "maintain", "write"] {
+            assert_eq!(writer_verdict(answer(yes)), Some(true), "{yes}");
+        }
+        for no in ["triage", "read", "none", ""] {
+            assert_eq!(writer_verdict(answer(no)), Some(false), "{no}");
+        }
+        let failed = |code: u16| Err(super::super::ApiError { status: reqwest::StatusCode::from_u16(code).ok(), message: String::new() });
+        // A token without push access to the repository: "no", remembered.
+        assert_eq!(writer_verdict(failed(403)), Some(false));
+        assert_eq!(writer_verdict(failed(404)), Some(false));
+        // Not an answer: ask again.
+        assert_eq!(writer_verdict(failed(500)), None);
+        assert_eq!(writer_verdict(Err(super::super::ApiError { status: None, message: "offline".into() })), None);
+    }
+
+    #[test]
+    fn switching_account_or_host_forgets_who_can_write() {
+        use crate::config::GitHubSettings;
+        let client = Client::new();
+        let key = ("acme/api".to_string(), "alice".to_string());
+        let settings = GitHubSettings::default();
+        client.configure(&settings);
+        client.writers.lock().unwrap().insert(key.clone(), (std::time::Instant::now(), true));
+        client.configure(&settings);
+        assert!(client.writers.lock().unwrap().contains_key(&key), "same account: kept");
+        client.configure(&GitHubSettings { account: "someone-else".into(), ..settings.clone() });
+        assert!(client.writers.lock().unwrap().is_empty(), "another account: forgotten");
+        client.writers.lock().unwrap().insert(key, (std::time::Instant::now(), true));
+        client.configure(&GitHubSettings { api_url: "https://ghe.example.com/api/v3".into(), ..settings });
+        assert!(client.writers.lock().unwrap().is_empty(), "another host: forgotten");
+    }
+
     use super::*;
 
     #[test]

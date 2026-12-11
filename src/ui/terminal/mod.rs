@@ -244,6 +244,8 @@ pub struct TerminalView {
     /// The blinking cursor's phase, and the last key press (which shows it).
     cursor_on: bool,
     typed_at: Instant,
+    /// The session it shows, so a person's typing is known to whatever would type there (`fleet::sessions::watch`).
+    session: Option<String>,
     ime: ime::Composition,
     /// Bytes of output it has had (a remote terminal's).
     received: u64,
@@ -476,6 +478,7 @@ impl TerminalView {
             sessions: None,
             cursor_on: true,
             typed_at: Instant::now(),
+            session: None,
             ime: ime::Composition::default(),
             received: 0,
             _tasks: vec![events, blink],
@@ -567,8 +570,16 @@ impl TerminalView {
     // -----------------------------------------------------------------------
     // Keyboard
 
+    /// Which session this terminal shows.
+    pub fn set_session(&mut self, id: &str) {
+        self.session = Some(id.to_string());
+    }
+
     fn prepare_input(&mut self, cx: &mut Context<Self>) {
         self.typed_at = Instant::now();
+        if let Some(id) = &self.session {
+            crate::fleet::sessions::watch::typed(id);
+        }
         self.cursor_on = true;
         let mut term = self.shared.term.lock();
         term.scroll_display(Scroll::Bottom);

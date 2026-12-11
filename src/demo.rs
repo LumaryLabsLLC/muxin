@@ -818,6 +818,8 @@ impl World {
             state_kind: None,
             state_msg: None,
             state_progress: None,
+            // Claude on the Forge watches its pull request.
+            watching_pr: (name == "claude-7f3a").then(|| crate::fleet::sessions::watch::WatchStatus { number: Some(142), watching: true, status: "Watching PR #142".into(), ..Default::default() }),
         };
         let (agents, sessions): (Vec<&str>, Vec<SessionInfo>) = match machine_id {
             "forge" => (
@@ -1020,6 +1022,7 @@ impl World {
             state_kind: None,
             state_msg: None,
             state_progress: None,
+            watching_pr: None,
         }
     }
 

@@ -813,14 +813,19 @@ fn rerun_on() -> bool {
 }
 
 /// The conversation a session's agent last reported (states.rs), when it was
-/// that agent's own.
+/// that agent's own. Claude Code's goes on under another id when it's moved
+/// to the background: the newest one it went on in (continued.rs).
 fn conversation_of(name: &str, agent: &str) -> Option<String> {
     let r = crate::states::read(name)?;
     let by = r["agent"].as_str().unwrap_or("");
     if !by.is_empty() && by != agent {
         return None;
     }
-    r["conversation"].as_str().filter(|c| !c.is_empty()).map(str::to_string)
+    let id = r["conversation"].as_str().filter(|c| !c.is_empty())?;
+    if agent == "claude" {
+        return Some(crate::continued::latest(id, r["transcript"].as_str().map(std::path::Path::new)));
+    }
+    Some(id.to_string())
 }
 
 /// What a session runs when it comes back after a restart, or is restarted,
@@ -1371,6 +1376,33 @@ mod tests {
             i.generation += 1;
             kill(&mut i);
         }
+    }
+
+    #[test]
+    fn claude_continues_where_its_conversation_went_on_after_it_moved_to_the_background() {
+        let dir = std::env::temp_dir().join(format!("muxen-daemon-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |id: &str, text: &str| std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+        // The old conversation, frozen, says where it went on; that one hasn't moved since.
+        write("old-1", "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"continued-in\",\"continuedInSessionId\":\"new-2\"}\n");
+        write("new-2", "{\"type\":\"derived-from\",\"v\":1,\"sessionId\":\"new-2\",\"sessions\":[{\"type\":\"claude_code_session\",\"id\":\"old-1\",\"via\":\"fork\"}]}\n");
+        let report = |agent: &str| json!({ "state": "idle", "source": "hook", "agent": agent, "conversation": "old-1", "pid": 10, "transcript": dir.join("old-1.jsonl") });
+        crate::states::replace("moved-claude", &report("claude")).unwrap();
+        assert_eq!(conversation_of("moved-claude", "claude").as_deref(), Some("new-2"));
+        let keep = resume::keep("claude", "claude --model opus");
+        let (_, command, how, ..) = agent_comeback("claude", "claude", &keep, false, conversation_of("moved-claude", "claude").as_deref(), true);
+        assert_eq!((command.as_str(), how), ("claude --model opus --resume new-2", "resumed"));
+        // Its transcript gone: the conversation it had.
+        std::fs::remove_file(dir.join("new-2.jsonl")).unwrap();
+        assert_eq!(conversation_of("moved-claude", "claude").as_deref(), Some("old-1"));
+        // Another agent's conversation isn't read as Claude Code's.
+        write("new-2", "");
+        crate::states::replace("moved-codex", &report("codex")).unwrap();
+        assert_eq!(conversation_of("moved-codex", "codex").as_deref(), Some("old-1"));
+        crate::states::remove("moved-claude");
+        crate::states::remove("moved-codex");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

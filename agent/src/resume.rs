@@ -273,7 +273,7 @@ pub fn keep_of(agent: &str, argv: &[String]) -> Keep {
 }
 
 /// A conversation's id as the agents' hooks say it; nothing else is typed into a shell.
-fn id_like(id: &str) -> bool {
+pub fn id_like(id: &str) -> bool {
     !id.is_empty() && id.len() <= 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 

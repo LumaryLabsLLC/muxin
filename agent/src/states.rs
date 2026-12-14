@@ -291,14 +291,17 @@ fn alive(_pid: u32) -> bool {
 /// Whether a report from the program `pid` speaks for the session, which
 /// `before` last heard from. Another agent CLI that the session's own one
 /// started (a `claude -p` in its Bash tool, say) runs the same hooks in the
-/// same session: it doesn't, while the one it heard from still runs.
-fn speaks_for(before: Option<&Value>, pid: Option<u32>, alive: impl Fn(u32) -> bool) -> bool {
+/// same session: it doesn't, while the one it heard from still runs. Unless
+/// it's where the session's conversation went on (`took_over`: Claude Code
+/// moved it to the background, to a process of its own, and the one it heard
+/// from stays as the window).
+fn speaks_for(before: Option<&Value>, pid: Option<u32>, alive: impl Fn(u32) -> bool, took_over: impl FnOnce(&Value) -> bool) -> bool {
     let (Some(before), Some(pid)) = (before, pid) else { return true };
     if before["source"].as_str() != Some("hook") {
         return true;
     }
     match before["pid"].as_u64().map(|p| p as u32) {
-        Some(owner) => owner == pid || !alive(owner),
+        Some(owner) => owner == pid || !alive(owner) || took_over(before),
         None => true,
     }
 }
@@ -307,10 +310,13 @@ fn speaks_for(before: Option<&Value>, pid: Option<u32>, alive: impl Fn(u32) -> b
 /// when it changes nothing.
 fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32>, at: i64, alive: impl Fn(u32) -> bool) -> Option<Value> {
     let state = meaning(input)?;
-    if !speaks_for(before, pid, alive) {
+    if !speaks_for(before, pid, alive, |b| agent == "claude" && crate::continued::took_over(b, input)) {
         return None;
     }
     let conversation = input["session_id"].as_str().filter(|c| !c.is_empty() && c.len() <= 200).map(str::to_string).or_else(|| before.and_then(|b| b["conversation"].as_str().map(str::to_string)));
+    // Where its transcript is (Claude Code's hooks say): to follow the conversation later (continued.rs).
+    let same = |b: &&Value| b["conversation"].as_str() == conversation.as_deref();
+    let transcript = input["transcript_path"].as_str().filter(|p| !p.is_empty() && p.len() <= 4096).map(str::to_string).or_else(|| before.filter(same).and_then(|b| b["transcript"].as_str().map(str::to_string)));
     let state = state.map(str::to_string).or_else(|| before.and_then(|b| b["state"].as_str().map(str::to_string)));
     let mut report = json!({
         "state": state,
@@ -320,6 +326,9 @@ fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32
         "event": input["hook_event_name"],
         "conversation": conversation,
     });
+    if let Some(transcript) = transcript {
+        report["transcript"] = json!(transcript);
+    }
     if let Some(pid) = pid {
         report["pid"] = json!(pid);
     }
@@ -332,7 +341,7 @@ fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32
             report["msg"] = json!(msg);
         }
     }
-    if before.is_some_and(|b| b["state"] == report["state"] && b["conversation"] == report["conversation"] && b["pid"] == report["pid"] && b["msg"] == report["msg"] && b["kind"] == report["kind"]) && state_kept(input) {
+    if before.is_some_and(|b| b["state"] == report["state"] && b["conversation"] == report["conversation"] && b["transcript"] == report["transcript"] && b["pid"] == report["pid"] && b["msg"] == report["msg"] && b["kind"] == report["kind"]) && state_kept(input) {
         return None;
     }
     Some(report)
@@ -515,8 +524,12 @@ pub fn from_escape(name: &str, said: &Said) {
         remove(name);
         return;
     };
-    let conversation = read(name).and_then(|b| b["conversation"].as_str().map(str::to_string));
+    let before = read(name);
+    let conversation = before.as_ref().and_then(|b| b["conversation"].as_str().map(str::to_string));
     let mut report = json!({ "state": state, "at": now(), "source": "escape", "conversation": conversation });
+    if let Some(transcript) = before.as_ref().and_then(|b| b["transcript"].as_str()) {
+        report["transcript"] = json!(transcript);
+    }
     if let Some(kind) = said.kind {
         report["kind"] = json!(kind);
     }
@@ -668,6 +681,43 @@ mod tests {
         // An escape code doesn't own the session.
         let escaped = json!({ "state": "working", "source": "escape" });
         assert!(from_hook("codex", &hook("Stop"), Some(&escaped), Some(20), 100, |_| true).is_some());
+    }
+
+    #[test]
+    fn a_conversation_moved_to_the_background_is_followed_and_a_claude_p_still_isnt() {
+        let dir = std::env::temp_dir().join(format!("muxen-states-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |id: &str| dir.join(format!("{id}.jsonl")).to_string_lossy().to_string();
+        let write = |id: &str, records: &[Value]| std::fs::write(path(id), records.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+        let input = |id: &str, event: &str| json!({ "session_id": id, "hook_event_name": event, "transcript_path": path(id) });
+        let derived = |me: &str, via: &str| json!({ "type": "derived-from", "v": 1, "sessionId": me, "sessions": [{ "type": "claude_code_session", "id": "old-1", "via": via, "started": me }] });
+        // The window (pid 10) started the conversation, and the report says where its transcript is.
+        write("old-1", &[json!({ "type": "user", "message": { "content": "hi" } })]);
+        let window = from_hook("claude", &input("old-1", "UserPromptSubmit"), None, Some(10), 100, |_| true).unwrap();
+        assert_eq!(window["transcript"].as_str(), Some(path("old-1").as_str()));
+        // Moved to the background: a new process (pid 20) runs it under a new id, the window still runs.
+        write("new-2", &[derived("new-2", "fork")]);
+        // Until the old transcript says it went on there, it isn't the session's (as before).
+        assert!(from_hook("claude", &input("new-2", "SessionStart"), Some(&window), Some(20), 101, |_| true).is_none());
+        write("old-1", &[json!({ "type": "user", "message": { "content": "hi" } }), json!({ "type": "continued-in", "continuedInSessionId": "new-2" })]);
+        let moved = from_hook("claude", &input("new-2", "UserPromptSubmit"), Some(&window), Some(20), 102, |_| true).unwrap();
+        assert_eq!((moved["state"].as_str(), moved["conversation"].as_str(), moved["pid"].as_u64()), (Some("working"), Some("new-2"), Some(20)));
+        assert_eq!(moved["transcript"].as_str(), Some(path("new-2").as_str()));
+        // Now it speaks for the session, and the window, with the old conversation, doesn't.
+        assert_eq!(from_hook("claude", &input("new-2", "Stop"), Some(&moved), Some(20), 103, |_| true).unwrap()["state"].as_str(), Some("done"));
+        assert!(from_hook("claude", &input("old-1", "Stop"), Some(&moved), Some(10), 103, |_| true).is_none());
+        // A `claude -p` the session's agent runs is still its own, even with the window's old id as its parent.
+        write("sub-3", &[derived("sub-3", "subprocess")]);
+        assert!(from_hook("claude", &input("sub-3", "Stop"), Some(&window), Some(30), 104, |_| true).is_none());
+        assert!(from_hook("claude", &input("sub-3", "Stop"), Some(&moved), Some(30), 104, |_| true).is_none());
+        // Another agent's hooks aren't read for it.
+        let codex = json!({ "state": "working", "source": "hook", "pid": 10, "conversation": "old-1", "agent": "codex" });
+        assert!(from_hook("codex", &input("new-2", "Stop"), Some(&codex), Some(20), 105, |_| true).is_none());
+        // A hook that doesn't say where its transcript is keeps the one of the same conversation.
+        let next = from_hook("claude", &json!({ "session_id": "new-2", "hook_event_name": "UserPromptSubmit" }), Some(&moved), Some(20), 106, |_| true).unwrap();
+        assert_eq!(next["transcript"].as_str(), Some(path("new-2").as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod apps;
 mod boxes;
 mod carry;
 mod client;
+mod continued;
 mod clipboard;
 mod crash;
 mod daemon;

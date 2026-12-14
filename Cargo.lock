@@ -4418,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "muxin"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

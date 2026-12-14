@@ -1,11 +1,9 @@
 //! Small building blocks in Zed's visual language: flat surfaces, hairline
 //! borders, ghost buttons, monospace numbers.
 
-use std::time::Duration;
-
 use gpui::{
-    Animation, AnimationExt, AnyView, App, ClickEvent, Div, ElementId, FontWeight, Hsla, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Svg, Transformation, Window, div, percentage, prelude::*, px,
+    AnyView, App, ClickEvent, Div, ElementId, FontWeight, Hsla, IntoElement,
+    ParentElement, RenderOnce, SharedString, Styled, Svg, Window, div, prelude::*, px,
     svg,
 };
 
@@ -323,12 +321,10 @@ pub fn agent_look(agent: &str) -> (&'static str, (u32, u32)) {
     }
 }
 
-pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoElement {
-    icon("loader-circle", size, color).with_animation(
-        id,
-        Animation::new(Duration::from_millis(900)).repeat(),
-        |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-    )
+/// A turning loader circle, paced by one timer for the whole app (spin.rs).
+/// `_id` is from when each spinner was an animation with its own state.
+pub fn spinner(_id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoElement {
+    super::spin::Spinner::new(size, color)
 }
 
 pub fn mono(text: impl Into<SharedString>) -> Div {

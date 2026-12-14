@@ -45,6 +45,7 @@ mod saved_recipes;
 mod schedule_dialog;
 mod schedules;
 mod snippets;
+mod spin;
 mod updates;
 mod usage;
 mod vm_dialog;
@@ -253,7 +254,7 @@ fn open_main_window(engine: Arc<Engine>, view: Option<&str>, cx: &mut App) -> Op
                     !hide
                 });
             }
-            view_entity
+            cx.new(|_| Shell { root: view_entity, turning: spin::Turning::default() })
         },
     );
     let window = match window {
@@ -267,9 +268,23 @@ fn open_main_window(engine: Arc<Engine>, view: Option<&str>, cx: &mut App) -> Op
     Some(())
 }
 
+/// The main window's own view: `Root`, kept as it was drawn until something in
+/// it changes (a cached view), with the spinners in it turning over it (spin.rs).
+/// Without it, each spinner step would lay out and draw the whole window again.
+struct Shell {
+    root: gpui::Entity<Root>,
+    turning: spin::Turning,
+}
+
+impl gpui::Render for Shell {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        spin::Layer::new(&self.turning, gpui::AnyView::from(self.root.clone()).cached(gpui::StyleRefinement::default().size_full()))
+    }
+}
+
 /// The app's main window, for bringing it back.
 struct MainWindow {
-    handle: gpui::WindowHandle<Root>,
+    handle: gpui::WindowHandle<Shell>,
     engine: Arc<Engine>,
     /// Not a test window (see `--view display:builtin`).
     takes_focus: bool,
@@ -283,9 +298,9 @@ impl gpui::Global for MainWindow {}
 fn show_main_window(cx: &mut App) {
     let Some(main) = cx.try_global::<MainWindow>() else { return };
     let (handle, takes_focus) = (main.handle, main.takes_focus);
-    let shown = handle.update(cx, |root, window, cx| {
+    let shown = handle.update(cx, |shell, window, cx| {
         order_in(window);
-        root.window_shown(window, cx);
+        shell.root.update(cx, |root, cx| root.window_shown(window, cx));
         window.activate_window();
     });
     // It really closed, with another window of ours keeping the app going (on Linux).
@@ -368,7 +383,7 @@ fn run_command(next: AppCommand, cx: &mut App) {
 
 fn with_root(cx: &mut App, f: impl FnOnce(&mut Root, &mut gpui::Window, &mut gpui::Context<Root>)) {
     if let Some(handle) = cx.try_global::<MainWindow>().map(|main| main.handle) {
-        let _ = handle.update(cx, f);
+        let _ = handle.update(cx, |shell, window, cx| shell.root.update(cx, |root, cx| f(root, window, cx)));
     }
 }
 
@@ -468,8 +483,8 @@ fn keep_from_napping() {}
 /// sight with everything in it (`show_main_window` brings it back), and the app
 /// keeps running until it's told to quit.
 fn hide_main_window(window: &mut gpui::Window, cx: &mut App) {
-    if let Some(Some(root)) = window.root::<Root>() {
-        root.update(cx, |root, cx| root.window_hidden(cx));
+    if let Some(Some(shell)) = window.root::<Shell>() {
+        shell.read(cx).root.clone().update(cx, |root, cx| root.window_hidden(cx));
     }
     if !cfg!(target_os = "macos") || !window.is_fullscreen() {
         order_out(window, cx);

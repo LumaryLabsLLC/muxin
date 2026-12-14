@@ -40,7 +40,8 @@ impl Root {
     pub(super) fn render_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let s = self.snapshot.clone();
-        let content_width = f32::from(window.viewport_size().width) - self.sidebar_width - PAGE_PADDING * 2.;
+        let sidebar = if self.sidebar_hidden { 0. } else { self.sidebar_width };
+        let content_width = f32::from(window.viewport_size().width) - sidebar - PAGE_PADDING * 2.;
 
         let mut body = page("overview-page", &self.page_scroll).child(self.overview_header(&theme, &s, cx));
         if let Some(err) = &s.inventory.error {

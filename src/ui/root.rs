@@ -4369,6 +4369,9 @@ impl Render for Root {
         let notice = self.render_notice(&theme);
         let menu = self.render_menu(&theme, window, cx);
         let palette = self.render_palette(&theme, cx);
+        // The spinners turn over the window (spin.rs), unless something lies
+        // over the page that they'd show through. (The menu is drawn after.)
+        super::spin::drawing_again(modal.is_some() || palette.is_some() || notice.is_some() || !knocks.is_empty() || self.peek.is_some());
 
         div()
             .id("workspace")

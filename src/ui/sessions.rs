@@ -194,6 +194,7 @@ impl Root {
         // Session ids in it are links: ⌘-click one to peek at it.
         let engine = self.engine.clone();
         view.update(cx, |v, _| v.set_sessions(Arc::new(move |word| known_session(&engine.current(), word))));
+        view.update(cx, |v, _| v.set_session(id));
         // When the attach ends (detached, the session ended, the network dropped), re-read the machine.
         let machine = id.split('/').next().unwrap_or_default().to_string();
         let sid = id.to_string();
@@ -934,7 +935,9 @@ impl Root {
             .border_b_1()
             .border_color(theme.border_variant)
             .child(header)
-            .children(info.git.as_ref().map(|g| div().flex().pl(px(44.)).min_w(px(0.)).child(git_line(&theme, &info.id, g, true))));
+            .children(info.git.as_ref().map(|g| {
+                div().flex().items_center().gap(px(8.)).pl(px(44.)).min_w(px(0.)).child(git_line(&theme, &info.id, g, true)).children(self.watch_chip(&theme, &info, cx))
+            }));
 
         // The terminal, or the panes of its split.
         let body = match self.pane_layout(id).cloned() {
@@ -2525,6 +2528,67 @@ impl Root {
                     Err(e) => this.notify_user(e, true, cx),
                 }
                 cx.notify();
+            });
+        });
+        self.track(task);
+    }
+
+    /// Whether a session's pull request is watched (its agent is woken when it
+    /// needs it), beside the pull request in its header: a click turns it on or off.
+    fn watch_chip(&self, theme: &Theme, info: &SessionInfo, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let over = info.git.as_ref().and_then(|g| g.pull.as_ref()).is_some_and(|p| matches!(p.state.as_str(), "merged" | "closed"));
+        if (info.git.as_ref().is_none_or(|g| g.pull.is_none()) || over) && info.watching_pr.is_none() {
+            return None;
+        }
+        let (color, text, tip) = match &info.watching_pr {
+            Some(w) if w.watching => (theme.info, w.status.clone(), "Stop watching this pull request"),
+            Some(w) => (theme.warning, w.status.clone(), "Watch this pull request again"),
+            None => (theme.text_muted, "Watch".to_string(), "Wake this agent when the pull request's checks fail, a review comes in, it conflicts or it ends"),
+        };
+        let on = info.watching_pr.as_ref().is_some_and(|w| w.watching);
+        let key = crate::fleet::sessions::watch::key(info);
+        Some(
+            div()
+                .id(SharedString::from(format!("watch-pr-{}", info.id)))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .h(px(18.))
+                .rounded(crate::ui::kit::corner(4.))
+                .bg(color.opacity(0.12))
+                .cursor_pointer()
+                .hover(|st| st.bg(color.opacity(0.22)))
+                .tooltip(move |window, cx| kit::Tooltip::view(tip.into(), window, cx))
+                .child(icon("eye", 11., color))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(color).child(cut(&text, 90)))
+                .on_click(cx.listener(move |this, _, _, cx| this.watch_pull_request(&key, !on, cx))),
+        )
+    }
+
+    /// Starts or stops watching a session's pull request.
+    fn watch_pull_request(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        if self.engine.is_demo() {
+            self.notify_user("This is the demo: nothing is watched.", false, cx);
+            return;
+        }
+        let engine = self.engine.clone();
+        let req = crate::api::SessionWatchRequest { session_id: Some(key.to_string()), pr: None, off: !on };
+        let job = engine.runtime().spawn({
+            let engine = engine.clone();
+            async move { crate::api::session_watch_pr(&engine, req).await }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(w)) => {
+                    // Shown at once, not at the next look.
+                    this.engine.show_pr_watches();
+                    this.notify_user(w.status, false, cx);
+                }
+                Ok(Err(e)) => this.notify_user(e.message, true, cx),
+                Err(e) => this.notify_user(e.to_string(), true, cx),
             });
         });
         self.track(task);

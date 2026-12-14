@@ -291,6 +291,8 @@ pub struct Client {
     scopes: Mutex<Option<Vec<String>>>,
     login: Mutex<Option<String>>,
     org_repos: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    /// Who can write to a repository, by (repository, login): when GitHub was asked and what it said (see hub::confirm_writers).
+    writers: Mutex<HashMap<(String, String), (Instant, bool)>>,
     release: Mutex<Option<(Instant, RunnerRelease)>>,
 }
 
@@ -309,6 +311,7 @@ impl Client {
             scopes: Mutex::new(None),
             login: Mutex::new(None),
             org_repos: Mutex::new(HashMap::new()),
+            writers: Mutex::new(HashMap::new()),
             release: Mutex::new(None),
         }
     }
@@ -327,6 +330,7 @@ impl Client {
             *self.login.lock().unwrap() = None;
             self.cache.lock().unwrap().clear();
             self.org_repos.lock().unwrap().clear();
+            self.writers.lock().unwrap().clear();
         }
     }
 

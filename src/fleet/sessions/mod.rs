@@ -64,6 +64,8 @@ pub const AGENTS: &[AgentKind] = &[
     AgentKind { id: "droid", name: "Droid", command: "droid", prompt_arg: true, prompt_flag: None },
     // Kimi Code: its prompt flag doesn't open its screen, so the prompt is typed in.
     AgentKind { id: "kimi", name: "Kimi Code", command: "kimi", prompt_arg: false, prompt_flag: None },
+    // Freehand (Microsoft): `-p` is headless, so its first prompt is typed in once it's up.
+    AgentKind { id: "freehand", name: "Freehand", command: "freehand", prompt_arg: false, prompt_flag: None },
     AgentKind { id: "shell", name: "Shell", command: "", prompt_arg: false, prompt_flag: None },
 ];
 
@@ -1383,6 +1385,7 @@ mod tests {
         assert_eq!(launch_line(agent("qwen").unwrap(), Some("fix tests"), false).0, "qwen -i 'fix tests'");
         assert_eq!(launch_line(agent("droid").unwrap(), Some("fix tests"), false).0, "droid 'fix tests'");
         assert_eq!(launch_line(agent("kimi").unwrap(), Some("fix tests"), false), ("kimi".to_string(), Some("fix tests".to_string())));
+        assert_eq!(launch_line(agent("freehand").unwrap(), Some("fix tests"), false), ("freehand".to_string(), Some("fix tests".to_string())));
         assert_eq!(default_title(agent("cursor").unwrap(), "~/code/api"), "Cursor Agent · api");
         // Every agent's session ids are found in terminal text (`cursor-3f9a`).
         for a in AGENTS {

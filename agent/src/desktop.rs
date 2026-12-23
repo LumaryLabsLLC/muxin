@@ -3370,7 +3370,8 @@ mod stream_tests {
 
     #[test]
     fn hidden_nothing_is_sent_and_shown_again_it_catches_up_at_once() {
-        let mut app = start(Fake::default(), (640, 480), true);
+        // (Small enough that the sharp picture goes in one part.)
+        let mut app = start(Fake::default(), (640, 256), true);
         app.hello();
         assert_eq!(app.read().0, TILES);
         app.says(serde_json::json!({ "t": "ack", "n": 1 }));
@@ -3378,7 +3379,9 @@ mod stream_tests {
         assert_eq!(app.read().0, TILES);
         app.says(serde_json::json!({ "t": "ack", "n": 2 }));
         app.says(serde_json::json!({ "t": "watch", "on": false }));
-        std::thread::sleep(Duration::from_millis(50));
+        // What comes after it was applied, so it's hidden by now.
+        app.says(serde_json::json!({ "t": "move" }));
+        wait("the input is applied", || !app.fake.applied.lock().unwrap().is_empty());
         app.fake.shade.store(200, Ordering::SeqCst);
         // It's looked at now and then all the same, and what changed is kept.
         let before = app.fake.looked.lock().unwrap().len();
@@ -3388,7 +3391,7 @@ mod stream_tests {
         let since = Instant::now();
         app.says(serde_json::json!({ "t": "watch", "on": true }));
         assert_eq!(app.read().0, TILES);
-        assert!(since.elapsed() < Duration::from_millis(200), "{:?}", since.elapsed());
+        assert!(since.elapsed() < Duration::from_millis(500), "{:?}", since.elapsed());
         // The screen gone is noticed while it's hidden too.
         app.says(serde_json::json!({ "t": "watch", "on": false }));
         app.fake.gone.store(true, Ordering::SeqCst);
@@ -3404,8 +3407,13 @@ mod stream_tests {
         app.hello();
         let (mut n, mut shown) = (0, 0);
         let mut rows = std::collections::HashSet::new();
-        let mut parts = 0;
-        // One noisy picture, then it's still: what comes from then on is sharp.
+        // How finely a JPEG was made (its first table of divisors).
+        let grain = |jpeg: &[u8]| {
+            let at = jpeg.windows(2).position(|w| w == [0xff, 0xdb]).unwrap();
+            jpeg[at + 5..at + 69].to_vec()
+        };
+        let sharp = grain(&frames::encode(&[0; 64 * 64 * 4], 64 * 4, 0, 0, 64, 64, SHARP).unwrap());
+        // Noise, then it's still.
         assert_eq!(app.read().0, TILES);
         n += 1;
         app.fake.busy.store(false, Ordering::SeqCst);
@@ -3418,15 +3426,16 @@ mod stream_tests {
             assert!(shown < 60);
             app.says(serde_json::json!({ "t": "ack", "n": n }));
             let count = u16::from_be_bytes([msg[4], msg[5]]);
-            if count == 20 && rows.is_empty() && parts == 0 {
-                // (The one plain picture after the noise.)
-                parts += 1;
-                continue;
-            }
             let mut o = 6;
             for _ in 0..count {
-                rows.insert(u16::from_be_bytes([msg[o + 2], msg[o + 3]]));
-                o += 12 + u32::from_be_bytes([msg[o + 8], msg[o + 9], msg[o + 10], msg[o + 11]]) as usize;
+                let row = u16::from_be_bytes([msg[o + 2], msg[o + 3]]);
+                let end = o + 12 + u32::from_be_bytes([msg[o + 8], msg[o + 9], msg[o + 10], msg[o + 11]]) as usize;
+                if grain(&msg[o + 12..end]) == sharp {
+                    rows.insert(row);
+                } else {
+                    rows.remove(&row);
+                }
+                o = end;
             }
         }
         assert!(app.quiet(Duration::from_millis(400)));

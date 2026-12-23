@@ -2056,6 +2056,14 @@ mod tests {
         // the promise it made counts for nothing in the processes that
         // remain. Their check of every machine looks at Nap again.
         drop(app);
+        // (A program another test is just starting can hold the lock a moment
+        // longer: it has this process's files until it runs.)
+        for _ in 0..200 {
+            if !asleep::app_open(&dir) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(!asleep::app_open(&dir));
         other.run_check(None).await;
         assert!(checked(&other, &nap) > before, "looked at once the app is gone");

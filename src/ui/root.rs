@@ -2580,7 +2580,7 @@ impl Root {
                 // (closed together).
                 if has_desktop {
                     if open || showing.is_some() && !on_virtual {
-                        rows.push(self.desktop_row(&theme, m, showing.is_some() && !on_virtual, cx).into_any_element());
+                        rows.push(self.desktop_row(&theme, m, true, showing.is_some() && !on_virtual, cx).into_any_element());
                     }
                     for d in m.displays.iter().filter(|d| d.is_added()) {
                         let selected = showing.as_ref().is_some_and(|s| s.as_deref() == Some(d.id.as_str()));
@@ -2594,7 +2594,7 @@ impl Root {
                 }
                 // Not open yet: a click opens it.
                 if offers_desktop && open {
-                    rows.push(self.desktop_row(&theme, m, false, cx).into_any_element());
+                    rows.push(self.desktop_row(&theme, m, false, false, cx).into_any_element());
                 }
                 if self.logs.contains_key(&m.id) && (open || self.route == Route::Logs(m.id.clone())) {
                     let shown = self.logs.get(&m.id).and_then(|v| v.read(cx).source_name().map(str::to_string));
@@ -3915,8 +3915,9 @@ impl Root {
         self.navigate(Route::Desktop(machine), window, cx);
     }
 
-    /// A desktop's item in the sidebar, under its machine.
-    fn desktop_row(&self, theme: &Theme, m: &Machine, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A desktop's item in the sidebar, under its machine. One that isn't
+    /// `opened` (only offered, see `desktops_only`) is dimmed, with nothing to close.
+    fn desktop_row(&self, theme: &Theme, m: &Machine, opened: bool, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (open, close) = (m.id.clone(), m.id.clone());
         let (from, to) = format::machine_tile(m);
         // Its main monitor: the size, and its menu on right-click (no Remove: it's real).
@@ -3941,12 +3942,13 @@ impl Root {
             .cursor_pointer()
             .when(selected, |d| d.bg(theme.element_selected))
             .when(!selected, |d| d.hover(|st| st.bg(theme.ghost_hover)))
-            .child(kit::tile("monitor", from, to, 16.))
-            .child(div().flex_1().text_size(px(12.5)).text_color(if selected { theme.text } else { theme.text_muted }).child("Desktop"))
+            .when(!opened, |d| d.tooltip(|window, cx| kit::Tooltip::view("Open the desktop".into(), window, cx)))
+            .child(div().flex_none().when(!opened, |d| d.opacity(0.5)).child(kit::tile("monitor", from, to, 16.)))
+            .child(div().flex_1().text_size(px(12.5)).text_color(if selected { theme.text } else if opened { theme.text_muted } else { theme.text_placeholder }).child("Desktop"))
             // The size lines up with the monitors' below; the close button
             // takes its place on hover.
-            .children(size.map(|s| div().flex_none().font_family(mono_font()).text_size(px(10.5)).text_color(theme.text_placeholder).group_hover("desktop-row", |st| st.invisible()).child(s)))
-            .child(
+            .children(size.map(|s| div().flex_none().font_family(mono_font()).text_size(px(10.5)).text_color(theme.text_placeholder).when(opened, |d| d.group_hover("desktop-row", |st| st.invisible())).child(s)))
+            .children(opened.then(|| {
                 div()
                     .id(SharedString::from(format!("side-d-x-{}", m.id)))
                     .absolute()
@@ -3958,8 +3960,8 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_desktop(&close, window, cx)
-                    })),
-            )
+                    }))
+            }))
             .when_some(right_click, |el, f| el.on_mouse_down(MouseButton::Right, f))
             // Its main monitor (the virtual ones are listed below it).
             .on_click(cx.listener(move |this, _, window, cx| this.show_display(open.clone(), None, window, cx)))

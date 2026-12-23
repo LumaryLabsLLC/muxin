@@ -66,8 +66,38 @@ delete the tag here and on GitHub, and run `scripts/release.sh` again. The app s
 universal. Intel takes longer: 0.9.0's run took about 85 minutes.
 The draft is made once every platform has built.
 
+Or build the Mac parts on your own Mac, below: then no job waits for GitHub's.
+
 Published releases are public: anyone can download them from the repository's
 Releases page.
+
+## Building the Mac parts here
+
+```sh
+scripts/release.sh 0.2.0 --mac
+```
+
+This tags the release like `--push`, but before pushing it builds what needs a
+Mac on this one: the agents for every platform and the app's DMG, signed and
+notarized. They go to GitHub in a draft release called `mac-parts-v0.2.0`. The
+release workflow finds them, builds only Linux and Windows, makes the usual
+draft, and deletes that one. Never publish a `mac-parts` draft.
+
+- The workflow only takes them when they were built from the tag's own commit.
+  Without them it builds everything on GitHub, as with `--push`.
+- They're built in a checkout of their own, `target/release-mac`, so changes
+  you haven't committed aren't in them. It stays to make the next one quicker;
+  `git worktree remove --force target/release-mac` frees its space.
+- They're marked as built with the macOS 15.5 SDK, like the ones from GitHub's
+  Macs (`MUXEN_SDK_VERSION` in `scripts/release-mac.sh`): macOS goes by that for
+  how windows look, so the app is the same wherever it's built.
+- When it fails, nothing was pushed. The script says how to go on.
+- `scripts/release-mac.sh 0.2.0 --try` builds a tag's Mac parts and checks them
+  without sending anything to GitHub.
+
+It needs Xcode, zig, cargo-zigbuild and the Rust targets `scripts/build-agents.sh`
+lists, the Developer ID certificate in your keychain, and the `muxen` notary
+profile (Signing and notarization, step 3).
 
 ## Homebrew
 

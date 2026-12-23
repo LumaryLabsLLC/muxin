@@ -3,6 +3,10 @@
 # makes the tag. Run by hand (Actions › release › Run workflow), it builds the
 # same files without a release, to try the pipeline.
 #
+# The Mac parts (the agents and the DMG) can also come from a Mac of ours:
+# scripts/release-mac.sh leaves them in a draft, mac-parts-v1.2.3, before the
+# tag is pushed. Then no job here needs a Mac.
+#
 # Signed and notarized when the signing secrets are set (see RELEASING.md);
 # without them the macOS app is an unsigned test build.
 #
@@ -30,9 +34,53 @@ env:
   SIGNED: ${{ secrets.MACOS_CERT_P12 != '' }}
 
 jobs:
+  # Takes the Mac parts built by scripts/release-mac.sh, when there are any for
+  # this very commit, and hands them on as the agents and macos jobs would.
+  mac-parts:
+    runs-on: ubuntu-latest
+    # Only a token that can write sees drafts.
+    permissions:
+      contents: write
+    outputs:
+      built: ${{ steps.find.outputs.built }}
+    steps:
+      - id: find
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft="mac-parts-$GITHUB_REF_NAME"
+          # Listed rather than asked for by name, so that an error isn't taken for "none".
+          found=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft) | .tag_name')
+          if ! grep -qxF "$draft" <<< "$found"; then
+            echo "No $draft: GitHub's Macs build the Mac parts."
+            exit 0
+          fi
+          gh release download "$draft" --pattern mac-parts.tar
+          mkdir parts && tar -xf mac-parts.tar -C parts
+          commit=$(cat parts/COMMIT)
+          [ "$commit" = "$GITHUB_SHA" ] || { echo "::error::$draft was built from $commit, but the tag is $GITHUB_SHA. Run scripts/release-mac.sh again, or delete that draft."; exit 1; }
+          [ -s "parts/Muxin-${GITHUB_REF_NAME#v}-macos.dmg" ] || { echo "::error::no DMG of this version in $draft"; exit 1; }
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.find.outputs.built == 'true'
+        with:
+          name: agents
+          path: parts/agents
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.find.outputs.built == 'true'
+        with:
+          name: macos
+          path: parts/Muxin-*-macos.dmg
+          if-no-files-found: error
+
   # The agent for every platform: the app ships them all and installs the right
   # one on each machine. Built on a Mac, which signs the macOS ones.
   agents:
+    needs: mac-parts
+    if: needs.mac-parts.outputs.built != 'true'
     runs-on: macos-15-intel
     # The signing secrets belong in this environment. No rust-cache: see the top.
     environment: release
@@ -116,7 +164,9 @@ jobs:
   # Intel and Arm, each built on its own kind of machine. The oldest Ubuntu
   # GitHub runs: the app needs this glibc (2.35) or newer.
   linux:
-    needs: agents
+    needs: [mac-parts, agents]
+    # (With the Mac parts already here, the agents job is skipped.)
+    if: ${{ !cancelled() && (needs.mac-parts.outputs.built == 'true' || needs.agents.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -173,7 +223,9 @@ jobs:
 
   # x64 and Arm, each built on its own kind of machine.
   windows:
-    needs: agents
+    needs: [mac-parts, agents]
+    # (With the Mac parts already here, the agents job is skipped.)
+    if: ${{ !cancelled() && (needs.mac-parts.outputs.built == 'true' || needs.agents.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -225,8 +277,11 @@ jobs:
 
   # A draft release with every file and their checksums, for a tag.
   release:
-    needs: [macos, linux, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac-parts, macos, linux, windows]
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.linux.result == 'success' && needs.windows.result == 'success'
+      && (needs.mac-parts.outputs.built == 'true' || needs.macos.result == 'success') }}
     runs-on: ubuntu-latest
     # The one job that writes: gh release create.
     permissions:
@@ -245,8 +300,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           # The secrets aren't visible here: the macos job says whether it signed.
-          SIGNED: ${{ needs.macos.outputs.signed }}
+          # (scripts/release-mac.sh makes nothing unsigned.)
+          SIGNED: ${{ needs.mac-parts.outputs.built == 'true' || needs.macos.outputs.signed }}
         run: |
           signed=$([ "$SIGNED" = true ] && echo "" || echo " (unsigned test build)")
           gh release create "$GITHUB_REF_NAME" dist/Muxin-* dist/SHA256SUMS.txt \
             --draft --title "Muxin ${GITHUB_REF_NAME#v}$signed" --generate-notes
+      - name: The Mac parts' draft isn't needed any more
+        if: needs.mac-parts.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "mac-parts-$GITHUB_REF_NAME" --yes

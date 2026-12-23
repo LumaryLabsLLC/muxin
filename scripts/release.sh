@@ -5,6 +5,7 @@
 #
 #   scripts/release.sh 0.2.0           # commit and tag here; push yourself
 #   scripts/release.sh 0.2.0 --push    # and push the branch and the tag
+#   scripts/release.sh 0.2.0 --mac     # and build the Mac parts here before pushing
 #
 # Run on another branch that main follows (like muxen), --push moves main up to
 # it too, here and on GitHub, when main can fast-forward.
@@ -13,12 +14,14 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-usage="usage: scripts/release.sh <version> [--push]"
+usage="usage: scripts/release.sh <version> [--push | --mac]"
 version=${1:?$usage}
 version=${version#v}
 push=
+mac=
 case "${2:-}" in
     --push) push=1 ;;
+    --mac) push=1 mac=1 ;;
     "") ;;
     *) echo "$usage" >&2; exit 2 ;;
 esac
@@ -44,6 +47,12 @@ fi
 git tag -a "v$version" -m "Muxin $version"
 echo "▸ tagged v$version on $(git rev-parse --short HEAD)"
 
+if [ -n "$mac" ] && ! scripts/release-mac.sh "$version"; then
+    echo "error: the Mac parts didn't build, so nothing was pushed. Once that's fixed:" >&2
+    echo "  scripts/release-mac.sh $version && git push origin HEAD v$version" >&2
+    echo "Or push now, and GitHub builds them: git push origin HEAD v$version" >&2
+    exit 1
+fi
 if [ -n "$push" ]; then
     branch=$(git branch --show-current)
     main=

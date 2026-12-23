@@ -47,6 +47,7 @@ ls dist/agents/muxen-agent-* >/dev/null 2>&1 || { echo "error: no agent builds i
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/agents"
 cp "$binary" "$app/Contents/MacOS/muxin"
+scripts/sdk-version.sh "$app/Contents/MacOS/muxin"
 cp assets/brand/Muxin.icns "$app/Contents/Resources/Muxin.icns"
 cp dist/agents/muxen-agent-* "$app/Contents/Resources/agents/"
 # Its license, and the third-party ones that must ship with every copy.

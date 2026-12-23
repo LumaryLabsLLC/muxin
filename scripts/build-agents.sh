@@ -30,6 +30,7 @@ case "$(uname -s)" in
   Darwin)
     build aarch64-apple-darwin darwin-aarch64 build
     build x86_64-apple-darwin darwin-x86_64 build
+    scripts/sdk-version.sh "$out/muxen-agent-darwin-aarch64" "$out/muxen-agent-darwin-x86_64"
     # Signed with a stable identity, a Mac keeps the agent's Screen Recording
     # and Accessibility permissions across updates (an ad-hoc signature
     # changes with every build, and the permissions go with it). By fingerprint:

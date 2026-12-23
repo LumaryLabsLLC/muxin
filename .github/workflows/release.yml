@@ -81,7 +81,7 @@ jobs:
   agents:
     needs: mac-parts
     if: needs.mac-parts.outputs.built != 'true'
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # The signing secrets belong in this environment. No rust-cache: see the top.
     environment: release
     steps:
@@ -118,7 +118,7 @@ jobs:
 
   macos:
     needs: agents
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # The signing secrets belong in this environment. No rust-cache: see the top.
     environment: release
     # Whether it signed, for the release job: that job can't see the secrets.

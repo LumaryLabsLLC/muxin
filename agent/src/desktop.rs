@@ -11,6 +11,8 @@
 //!                FRAME  [width: u16 BE][height: u16 BE][JPEG]  (whole frames, for screenshots)
 //!                META   JSON, what changed about an app's window shown: {"cursor"}, {"drag"}, {"minimized"}
 //! app → screen   INPUT  JSON {"t": "move" | "button" | "scroll" | "key" | "text" | "resize", ...}
+//!                       {"t": "ack", "n": how many TILES and FRAMEs it has shown}, when it asked for `flow` (0 once it has the HELLO)
+//!                       {"t": "watch", "on": whether anyone looks at it (hidden, no pictures are sent)}
 //! ```
 //!
 //! Coordinates are in frame pixels; the screen may be scaled down to fit
@@ -415,19 +417,19 @@ pub fn no_session() -> Option<String> {
     None
 }
 
-/// `muxen-agent screen [fps] [quality] [max_width] [tiles|frames] [display]`:
+/// `muxen-agent screen [fps] [quality] [max_width] [tiles|frames] [display] [flow]`:
 /// streams a screen on stdout and applies input from stdin until either
-/// closes. `display` is one from `displays` (see displays.rs); without it, the
+/// closes. `flow`: whoever watches says what it has shown (see `Asked`). `display` is one from `displays` (see displays.rs); without it, the
 /// whole desktop (Linux) or the main display (a Mac).
 pub fn run(args: &[String]) -> i32 {
     let num = |i: usize, default: u32| args.get(i).and_then(|a| a.parse::<u32>().ok()).unwrap_or(default);
     let (fps, quality, max_width) = (num(0, 30).clamp(1, 60), num(1, 75).clamp(20, 95), num(2, 1920).max(320));
-    let tiles = args.get(3).map(String::as_str) == Some("tiles");
+    let asked = Asked { fps, quality: quality as u8, max_width, tiles: args.get(3).map(String::as_str) == Some("tiles"), flow: args.get(5).map(String::as_str) == Some("flow") };
     let display = args.get(4).map(String::as_str).filter(|d| !d.is_empty() && *d != "main");
     #[cfg(target_os = "linux")]
     {
         match x11::X11::open(display) {
-            Ok(screen) => stream(screen, fps, quality as u8, max_width, tiles),
+            Ok(screen) => stream(screen, asked),
             Err(e) => refused(e),
         }
     }
@@ -435,7 +437,7 @@ pub fn run(args: &[String]) -> i32 {
     {
         if let Some(id) = display.and_then(|d| d.strip_prefix("window:")) {
             return match mac::Mac::open_window(fps, max_width, id) {
-                Ok(screen) => stream(screen, fps, quality as u8, max_width, tiles),
+                Ok(screen) => stream(screen, asked),
                 Err(e) => refused(e),
             };
         }
@@ -445,14 +447,14 @@ pub fn run(args: &[String]) -> i32 {
             Some(Err(_)) => return refused(format!("No display called {}.", display.unwrap_or_default())),
         };
         match mac::Mac::open(fps, max_width, id) {
-            Ok(screen) => stream(screen, fps, quality as u8, max_width, tiles),
+            Ok(screen) => stream(screen, asked),
             Err(e) => refused(e),
         }
     }
     #[cfg(windows)]
     {
         match crate::win_screen::WinScreen::open(display) {
-            Ok(screen) => stream(screen, fps, quality as u8, max_width, tiles),
+            Ok(screen) => stream(screen, asked),
             Err(e) => refused(e),
         }
     }
@@ -600,20 +602,65 @@ impl Screen for crate::win_screen::WinScreen {
     }
 }
 
-/// Streams a screen: `tiles`, only what changed as JPEG strips (the live
-/// view); otherwise the whole frame as one JPEG whenever anything changed
-/// (screenshots). Input arrives on stdin as it happens.
-fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles: bool) -> i32 {
-    use std::io::Write;
+/// How a stream was asked for.
+#[derive(Clone, Copy)]
+struct Asked {
+    fps: u32,
+    /// JPEG quality of what's moving.
+    quality: u8,
+    max_width: u32,
+    /// Only what changed as JPEG strips (the live view); otherwise the whole
+    /// frame as one JPEG whenever anything changed (screenshots).
+    tiles: bool,
+    /// The app says what it has shown (`{"t": "ack", "n": <pictures so far>}`
+    /// among its input): pictures are held back while it's behind (pace.rs).
+    flow: bool,
+}
+
+/// Streams a screen on stdout. Input arrives on stdin as it happens.
+fn stream(mut screen: impl Screen, asked: Asked) -> i32 {
+    let code = serve(&mut screen, asked, std::io::stdin(), std::io::stdout());
+    ended(&mut screen, code)
+}
+
+/// What the stream's own thread wakes up for.
+enum Event {
+    /// Input for the screen, in the order it came.
+    Input(Value),
+    /// The app has shown this many pictures.
+    Shown(u64),
+    /// Whether anyone looks at it: hidden, it goes on without sending pictures.
+    Watched(bool),
+    /// A picture this big goes out now.
+    Sending(usize, std::time::Instant),
+    /// The encoder is done with what it was given: a buffer back, and whether
+    /// some of the picture was sent soft and not yet sharp.
+    Done(Option<Vec<u8>>, bool),
+    /// The app is gone.
+    Closed,
+}
+
+/// Work for the thread that compresses and sends.
+enum Job {
+    /// A picture of the screen (BGRA, this many pixels) to send what changed of.
+    Picture { pixels: Vec<u8>, size: (usize, usize), quality: u8, sharp: Option<usize> },
+    /// Nothing changed: what was sent soft goes again sharp, about this many
+    /// bytes of it (None: all).
+    Sharpen(Option<usize>),
+    Meta(Vec<u8>),
+}
+
+/// The stream itself. The screen and its input stay on this thread, and
+/// compressing and sending are another's: input is applied as it comes,
+/// however long a picture takes to get out.
+fn serve(screen: &mut impl Screen, asked: Asked, mut input: impl std::io::Read + Send + 'static, mut out: impl std::io::Write + Send + 'static) -> i32 {
+    use frames::Scaler;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use frames::{Patch, Scaler, TILE, encode};
-
-
     let (mut sw, mut sh) = screen.size();
     let frame_size = |sw: usize, sh: usize, max_frame: usize| {
-        let fw = (max_width as usize).min(max_frame).min(sw).max(1);
+        let fw = (asked.max_width as usize).min(max_frame).min(sw).max(1);
         (fw, (sh * fw / sw.max(1)).max(1))
     };
     let (mut fw, mut fh) = frame_size(sw, sh, screen.max_frame());
@@ -621,59 +668,121 @@ fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles:
     for (k, v) in [("width", fw), ("height", fh), ("screen_width", sw), ("screen_height", sh)] {
         info.insert(k.into(), v.into());
     }
-    hello(&Value::Object(info));
+    if asked.flow {
+        info.insert("flow".into(), true.into());
+    }
+    let info = serde_json::to_vec(&Value::Object(info)).unwrap_or_default();
+    if crate::proto::write_frame(&mut out, HELLO, &info).and_then(|_| out.flush()).is_err() {
+        return 0;
+    }
+    let began = Instant::now();
     let mut scaler = Scaler::new(sw, sh, fw, fh);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
 
-    let (tx, rx) = mpsc::channel::<Value>();
+    let (tx, rx) = mpsc::channel::<Event>();
+    let events = tx.clone();
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        while let Ok((kind, payload)) = crate::proto::read_frame(&mut stdin) {
-            if kind == INPUT {
-                if let Ok(v) = serde_json::from_slice::<Value>(&payload) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
-                }
+        while let Ok((kind, payload)) = crate::proto::read_frame(&mut input) {
+            if kind != INPUT {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&payload) else { continue };
+            let event = match v["t"].as_str() {
+                Some("ack") => Event::Shown(v["n"].as_u64().unwrap_or(0)),
+                Some("watch") => Event::Watched(v["on"].as_bool().unwrap_or(true)),
+                _ => Event::Input(v),
+            };
+            if events.send(event).is_err() {
+                return;
+            }
+        }
+        let _ = events.send(Event::Closed);
+    });
+    let (jobs, work) = mpsc::channel::<Job>();
+    let sender = std::thread::spawn(move || {
+        let mut encoder = Encoder { out, events: tx, tiles: asked.tiles, refine: asked.tiles && asked.quality < SHARP, workers, size: (0, 0), prev: None, soft: Vec::new(), changed_at: Instant::now(), sharp_row: 48 * 1024 };
+        while let Ok(job) = work.recv() {
+            if !encoder.run(job) {
+                let _ = encoder.events.send(Event::Closed);
+                return;
             }
         }
     });
 
-    let tick = Duration::from_millis(1000 / fps as u64);
+    let tick = Duration::from_millis(1000 / asked.fps as u64);
+    // Hidden, the screen is looked at now and then all the same: that's what
+    // tells when it's gone or another size.
+    const HIDDEN_TICK: Duration = Duration::from_secs(1);
     let mut next = Instant::now();
+    let mut pace = crate::pace::Pace::new(asked.flow, asked.quality, began);
+    let mut watched = true;
+    // The encoder has nothing to do. Its buffer and this one take turns.
+    let mut idle = true;
     let mut cur = vec![0u8; fw * fh * 4];
-    let mut prev: Option<Vec<u8>> = None;
-    // Tiles sent soft (at `quality`), sent again sharp once the picture has
-    // been still a moment: text ends up crisp without every frame costing that.
-    let refine = tiles && quality < SHARP;
-    let mut soft = vec![false; fw.div_ceil(TILE) * fh.div_ceil(TILE)];
-    let mut changed_at = Instant::now();
-    let mut stdout = std::io::stdout().lock();
-    let code = loop {
-        // Input first, until it's time for a frame; a frame soon after input
-        // shows its effect without waiting a whole tick.
-        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(event) => {
-                screen.apply(&event, (fw, fh));
-                while let Ok(more) = rx.try_recv() {
-                    screen.apply(&more, (fw, fh));
+    // `cur` has a picture that hasn't gone to it yet.
+    let mut held = false;
+    let mut soft = false;
+    let code = 'stream: loop {
+        // What has come meanwhile first, all of it, then a picture when it's
+        // time for one, the encoder is free and the network is ready for it.
+        let now = Instant::now();
+        let at = match (idle, watched) {
+            (false, _) => None,
+            (true, false) => Some(next),
+            (true, true) => pace.next(now).map(|t| t.max(next)),
+        };
+        let first = match at {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(now)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 0,
+                got => got.ok(),
+            },
+            None => match rx.recv() {
+                Ok(event) => Some(event),
+                Err(_) => break 0,
+            },
+        };
+        if let Some(first) = first {
+            let mut applied = false;
+            for event in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                match event {
+                    Event::Input(e) => {
+                        screen.apply(&e, (fw, fh));
+                        applied = true;
+                    }
+                    Event::Shown(n) => pace.shown(n, Instant::now()),
+                    Event::Watched(on) => {
+                        if on && !watched {
+                            next = Instant::now();
+                        }
+                        watched = on;
+                    }
+                    Event::Sending(bytes, at) => pace.sending(bytes, at),
+                    Event::Done(buffer, left) => {
+                        if let Some(b) = buffer {
+                            cur = b;
+                        }
+                        (idle, soft) = (true, left);
+                    }
+                    Event::Closed => break 'stream 0,
                 }
-                screen.flush();
-                next = next.min(Instant::now() + Duration::from_millis(12));
-                continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break 0,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            if applied {
+                screen.flush();
+                // A picture soon after input shows its effect without waiting
+                // a whole tick.
+                if watched {
+                    next = next.min(Instant::now() + Duration::from_millis(12));
+                }
+            }
+            continue;
         }
-        next = Instant::now() + tick;
+        next = Instant::now() + if watched { tick } else { HIDDEN_TICK };
         // A new size: everything is sent again at it (each message says its size).
         if screen.resized() {
             (sw, sh) = screen.size();
             (fw, fh) = frame_size(sw, sh, screen.max_frame());
             scaler = Scaler::new(sw, sh, fw, fh);
-            cur = vec![0u8; fw * fh * 4];
-            prev = None;
-            soft = vec![false; fw.div_ceil(TILE) * fh.div_ceil(TILE)];
+            held = false;
         }
         if let Some(mut meta) = screen.meta() {
             // Its drag areas, in frame pixels like everything else.
@@ -685,34 +794,107 @@ fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles:
                     }
                 }
             }
-            if crate::proto::write_frame(&mut stdout, META, &serde_json::to_vec(&meta).unwrap_or_default()).and_then(|_| stdout.flush()).is_err() {
-                break 0;
+            let _ = jobs.send(Job::Meta(serde_json::to_vec(&meta).unwrap_or_default()));
+        }
+        pace.taking(Instant::now());
+        match screen.grab() {
+            None => break 1,
+            Some(None) => {}
+            Some(Some(src)) if src.len() < sw * sh * 4 => break 1,
+            Some(Some(src)) => {
+                cur.resize(fw * fh * 4, 0);
+                let band_rows = fh.div_ceil(workers);
+                std::thread::scope(|s| {
+                    for (band, out) in cur.chunks_mut(band_rows * fw * 4).enumerate() {
+                        let scaler = &scaler;
+                        s.spawn(move || scaler.rows(src, band * band_rows, ((band + 1) * band_rows).min(fh), out));
+                    }
+                });
+                held = true;
             }
         }
-        let src = match screen.grab() {
-            None => break 1,
-            Some(None) => None,
-            Some(Some(src)) if src.len() < sw * sh * 4 => break 1,
-            Some(Some(src)) => Some(src),
-        };
-        let Some(src) = src else {
-            if refine && !send_sharp(&mut stdout, prev.as_deref(), (fw, fh), &mut soft, changed_at, workers) {
-                break 0;
-            }
+        if !watched {
+            continue;
+        }
+        let job = if held {
+            held = false;
+            Job::Picture { pixels: std::mem::take(&mut cur), size: (fw, fh), quality: pace.quality(), sharp: pace.portion() }
+        } else if soft {
+            Job::Sharpen(pace.portion())
+        } else {
             continue;
         };
+        idle = false;
+        if jobs.send(job).is_err() {
+            break 0;
+        }
+    };
+    // The screen went by itself: what was on its way still goes out. (When
+    // the app is gone, a write may never end.)
+    drop(jobs);
+    if code != 0 {
+        let _ = sender.join();
+    }
+    code
+}
 
-        // Bands of tile rows, one per worker: scale, compare, encode what changed.
-        let band_rows = fh.div_ceil(TILE).div_ceil(workers) * TILE;
-        let previous = prev.as_deref();
+/// Compresses what changed and sends it, on a thread of its own.
+struct Encoder<W> {
+    out: W,
+    events: std::sync::mpsc::Sender<Event>,
+    tiles: bool,
+    /// Tiles sent soft (at a stream's quality) are sent again sharp once the
+    /// picture has been still a moment: text ends up crisp without every
+    /// frame costing that.
+    refine: bool,
+    workers: usize,
+    size: (usize, usize),
+    /// What the app has now, to compare the next picture with.
+    prev: Option<Vec<u8>>,
+    soft: Vec<bool>,
+    changed_at: std::time::Instant,
+    /// About how many bytes a row of sharp tiles takes.
+    sharp_row: usize,
+}
+
+impl<W: std::io::Write> Encoder<W> {
+    /// False when the app is gone.
+    fn run(&mut self, job: Job) -> bool {
+        let back = match job {
+            Job::Meta(meta) => return crate::proto::write_frame(&mut self.out, META, &meta).and_then(|_| self.out.flush()).is_ok(),
+            Job::Sharpen(most) => self.sharpen(most).map(|_| None),
+            Job::Picture { pixels, size, quality, sharp } => self.picture(pixels, size, quality, sharp).map(Some),
+        };
+        match back {
+            Some(buffer) => self.events.send(Event::Done(buffer, self.soft.contains(&true))).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends a picture: noted as on its way before it is, as its answer may
+    /// come before the write is over.
+    fn send(&mut self, kind: u8, msg: &[u8]) -> bool {
+        self.events.send(Event::Sending(msg.len(), std::time::Instant::now())).is_ok() && crate::proto::write_frame(&mut self.out, kind, msg).and_then(|_| self.out.flush()).is_ok()
+    }
+
+    /// Sends what `cur` changed. A buffer to use again, or None when the app
+    /// is gone.
+    fn picture(&mut self, cur: Vec<u8>, (fw, fh): (usize, usize), quality: u8, sharp: Option<usize>) -> Option<Vec<u8>> {
+        use frames::{Patch, TILE, encode};
+        if self.size != (fw, fh) {
+            self.size = (fw, fh);
+            self.prev = None;
+            self.soft = vec![false; fw.div_ceil(TILE) * fh.div_ceil(TILE)];
+        }
+        // Bands of tile rows, one per worker: compare, encode what changed.
+        let band_rows = fh.div_ceil(TILE).div_ceil(self.workers) * TILE;
+        let previous = self.prev.as_deref();
         let patches: Vec<Patch> = std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for (band, out) in cur.chunks_mut(band_rows * fw * 4).enumerate() {
-                let (scaler, previous) = (&scaler, previous);
+            for y0 in (0..fh).step_by(band_rows) {
+                let cur = &cur;
                 handles.push(s.spawn(move || {
-                    let y0 = band * band_rows;
                     let y1 = (y0 + band_rows).min(fh);
-                    scaler.rows(src, y0, y1, out);
                     let mut found = Vec::new();
                     let mut ty = y0;
                     while ty < y1 {
@@ -723,8 +905,7 @@ fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles:
                             let tw = TILE.min(fw - tx);
                             (ty..ty + th).any(|y| {
                                 let o = y * fw * 4 + tx * 4;
-                                let l = (y - y0) * fw * 4 + tx * 4;
-                                out[l..l + tw * 4] != p[o..o + tw * 4]
+                                cur[o..o + tw * 4] != p[o..o + tw * 4]
                             })
                         };
                         let mut tx = 0;
@@ -738,7 +919,7 @@ fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles:
                                 tx += TILE;
                             }
                             let w = tx.min(fw) - start;
-                            if let Some(jpeg) = encode(out, fw * 4, start, ty - y0, w, th, quality) {
+                            if let Some(jpeg) = encode(cur, fw * 4, start, ty, w, th, quality) {
                                 found.push(Patch { x: start as u16, y: ty as u16, w: w as u16, h: th as u16, jpeg });
                             }
                         }
@@ -750,43 +931,90 @@ fn stream(mut screen: impl Screen, fps: u32, quality: u8, max_width: u32, tiles:
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         if patches.is_empty() {
-            if refine && !send_sharp(&mut stdout, prev.as_deref(), (fw, fh), &mut soft, changed_at, workers) {
-                break 0;
-            }
-            continue;
+            return self.sharpen(sharp).map(|_| cur);
         }
-        changed_at = Instant::now();
-        let sent = if tiles {
-            if refine {
+        self.changed_at = std::time::Instant::now();
+        let sent = if self.tiles {
+            if self.refine {
                 let cols = fw.div_ceil(TILE);
                 for p in &patches {
                     let (tx0, ty0) = (p.x as usize / TILE, p.y as usize / TILE);
                     for ty in ty0..(p.y as usize + p.h as usize).div_ceil(TILE) {
                         for tx in tx0..(p.x as usize + p.w as usize).div_ceil(TILE) {
-                            soft[ty * cols + tx] = true;
+                            self.soft[ty * cols + tx] = true;
                         }
                     }
                 }
             }
-            crate::proto::write_frame(&mut stdout, TILES, &tiles_message(fw, fh, &patches))
+            self.send(TILES, &tiles_message(fw, fh, &patches))
         } else {
-            let Some(jpeg) = encode(&cur, fw * 4, 0, 0, fw, fh, quality) else { continue };
+            let Some(jpeg) = encode(&cur, fw * 4, 0, 0, fw, fh, quality) else { return Some(cur) };
             let mut msg = Vec::with_capacity(4 + jpeg.len());
             msg.extend((fw as u16).to_be_bytes());
             msg.extend((fh as u16).to_be_bytes());
             msg.extend(jpeg);
-            crate::proto::write_frame(&mut stdout, FRAME, &msg)
+            self.send(FRAME, &msg)
         };
-        if sent.and_then(|_| stdout.flush()).is_err() {
-            break 0;
+        // (The first time, there's no buffer of an earlier picture to give back.)
+        sent.then(|| self.prev.replace(cur).unwrap_or_default())
+    }
+
+    /// Once the picture has been still a moment, tiles last sent soft go
+    /// again sharp: about `most` bytes of them, from the top, the others in
+    /// their turn. None when the app is gone.
+    fn sharpen(&mut self, most: Option<usize>) -> Option<()> {
+        use frames::{Patch, TILE, encode};
+        let (fw, fh) = self.size;
+        let Some(frame) = self.prev.as_deref().filter(|_| self.changed_at.elapsed() >= std::time::Duration::from_millis(300)) else { return Some(()) };
+        let cols = fw.div_ceil(TILE);
+        let mut rows: Vec<usize> = (0..fh.div_ceil(TILE)).filter(|ty| self.soft[ty * cols..(ty + 1) * cols].contains(&true)).collect();
+        if let Some(most) = most {
+            rows.truncate((most / self.sharp_row.max(1)).max(1));
         }
-        // What the app has now, to compare the next frame with.
-        match &mut prev {
-            Some(p) => std::mem::swap(p, &mut cur),
-            None => prev = Some(cur.clone()),
+        if rows.is_empty() {
+            return Some(());
         }
-    };
-    ended(&mut screen, code)
+        let soft = &self.soft;
+        let patches: Vec<Patch> = std::thread::scope(|s| {
+            let handles: Vec<_> = rows
+                .chunks(rows.len().div_ceil(self.workers).max(1))
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut found = Vec::new();
+                        for &ty in chunk {
+                            let (y, h) = (ty * TILE, TILE.min(fh - ty * TILE));
+                            let mut tx = 0;
+                            while tx < cols {
+                                if !soft[ty * cols + tx] {
+                                    tx += 1;
+                                    continue;
+                                }
+                                let start = tx;
+                                while tx < cols && soft[ty * cols + tx] {
+                                    tx += 1;
+                                }
+                                let (x, w) = (start * TILE, (tx * TILE).min(fw) - start * TILE);
+                                if let Some(jpeg) = encode(frame, fw * 4, x, y, w, h, SHARP) {
+                                    found.push(Patch { x: x as u16, y: y as u16, w: w as u16, h: h as u16, jpeg });
+                                }
+                            }
+                        }
+                        found
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for ty in &rows {
+            self.soft[ty * cols..(ty + 1) * cols].fill(false);
+        }
+        if patches.is_empty() {
+            return Some(());
+        }
+        let msg = tiles_message(fw, fh, &patches);
+        self.sharp_row = (msg.len() / rows.len()).max(1);
+        self.send(TILES, &msg).then_some(())
+    }
 }
 
 /// The stream is over, however it ended (the app closed it, the window
@@ -820,48 +1048,6 @@ fn tiles_message(fw: usize, fh: usize, patches: &[frames::Patch]) -> Vec<u8> {
         msg.extend(&p.jpeg);
     }
     msg
-}
-
-/// Once the picture has been still a moment, the tiles last sent soft go
-/// again sharp. False when the app is gone.
-fn send_sharp(out: &mut impl std::io::Write, frame: Option<&[u8]>, (fw, fh): (usize, usize), soft: &mut [bool], changed_at: std::time::Instant, workers: usize) -> bool {
-    use frames::{Patch, TILE, encode};
-    let Some(frame) = frame.filter(|_| changed_at.elapsed() >= std::time::Duration::from_millis(300) && soft.iter().any(|s| *s)) else { return true };
-    let cols = fw.div_ceil(TILE);
-    let rows: Vec<usize> = (0..fh.div_ceil(TILE)).filter(|ty| soft[ty * cols..(ty + 1) * cols].iter().any(|s| *s)).collect();
-    let soft_ref = &*soft;
-    let patches: Vec<Patch> = std::thread::scope(|s| {
-        let handles: Vec<_> = rows
-            .chunks(rows.len().div_ceil(workers).max(1))
-            .map(|chunk| {
-                s.spawn(move || {
-                    let mut found = Vec::new();
-                    for &ty in chunk {
-                        let (y, h) = (ty * TILE, TILE.min(fh - ty * TILE));
-                        let mut tx = 0;
-                        while tx < cols {
-                            if !soft_ref[ty * cols + tx] {
-                                tx += 1;
-                                continue;
-                            }
-                            let start = tx;
-                            while tx < cols && soft_ref[ty * cols + tx] {
-                                tx += 1;
-                            }
-                            let (x, w) = (start * TILE, (tx * TILE).min(fw) - start * TILE);
-                            if let Some(jpeg) = encode(frame, fw * 4, x, y, w, h, SHARP) {
-                                found.push(Patch { x: x as u16, y: y as u16, w: w as u16, h: h as u16, jpeg });
-                            }
-                        }
-                    }
-                    found
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    });
-    soft.fill(false);
-    patches.is_empty() || crate::proto::write_frame(out, TILES, &tiles_message(fw, fh, &patches)).and_then(|_| out.flush()).is_ok()
 }
 
 /// The quality what was sent soft is sent again at (with full colour detail).
@@ -3010,5 +3196,239 @@ mod mac {
             assert_eq!(press('c', CTRL), MacPress::Key(34, CTRL));
             assert_eq!(press('c', CMD), MacPress::Key(8, CMD));
         }
+    }
+}
+
+/// The stream (`serve`) with a made-up screen and an app at the other end of
+/// a pair of sockets, as slow as a test wants it.
+#[cfg(all(test, unix))]
+mod stream_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A screen of one colour (`shade`), or noise that's new each time it's
+    /// looked at (`busy`).
+    #[derive(Clone, Default)]
+    struct Fake {
+        shade: Arc<AtomicU8>,
+        busy: Arc<AtomicBool>,
+        gone: Arc<AtomicBool>,
+        looked: Arc<Mutex<Vec<Instant>>>,
+        applied: Arc<Mutex<Vec<(Value, Instant)>>>,
+    }
+
+    struct FakeScreen {
+        fake: Fake,
+        size: (usize, usize),
+        pixels: Vec<u8>,
+        last: Option<u8>,
+        seed: u32,
+    }
+
+    impl Screen for FakeScreen {
+        fn size(&self) -> (usize, usize) {
+            self.size
+        }
+        fn grab(&mut self) -> Option<Option<&[u8]>> {
+            if self.fake.gone.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.fake.looked.lock().unwrap().push(Instant::now());
+            let shade = self.fake.shade.load(Ordering::SeqCst);
+            if self.fake.busy.load(Ordering::SeqCst) {
+                for b in self.pixels.iter_mut() {
+                    self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = (self.seed >> 24) as u8;
+                }
+                self.last = None;
+            } else if self.last == Some(shade) {
+                return Some(None);
+            } else {
+                self.pixels.fill(shade);
+                self.last = Some(shade);
+            }
+            Some(Some(&self.pixels))
+        }
+        fn apply(&mut self, e: &Value, _: (usize, usize)) {
+            self.fake.applied.lock().unwrap().push((e.clone(), Instant::now()));
+        }
+    }
+
+    struct App {
+        fake: Fake,
+        to: UnixStream,
+        from: UnixStream,
+        ended: std::thread::JoinHandle<i32>,
+    }
+
+    fn start(fake: Fake, size: (usize, usize), flow: bool) -> App {
+        let (to, input) = UnixStream::pair().unwrap();
+        let (out, from) = UnixStream::pair().unwrap();
+        from.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let theirs = fake.clone();
+        let ended = std::thread::spawn(move || {
+            let mut screen = FakeScreen { fake: theirs, size, pixels: vec![0; size.0 * size.1 * 4], last: None, seed: 1 };
+            serve(&mut screen, Asked { fps: 30, quality: 78, max_width: 5000, tiles: true, flow }, input, out)
+        });
+        App { fake, to, from, ended }
+    }
+
+    impl App {
+        fn read(&mut self) -> (u8, Vec<u8>) {
+            crate::proto::read_frame(&mut self.from).unwrap()
+        }
+        fn says(&mut self, v: Value) {
+            crate::proto::write_frame(&mut self.to, INPUT, v.to_string().as_bytes()).unwrap();
+            self.to.flush().unwrap();
+        }
+        /// Whether nothing comes for this long.
+        fn quiet(&mut self, long: Duration) -> bool {
+            self.from.set_read_timeout(Some(long)).unwrap();
+            let mut one = [0u8; 1];
+            let quiet = std::io::Read::read(&mut self.from, &mut one).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+            self.from.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            quiet
+        }
+        fn hello(&mut self) -> Value {
+            let (kind, hello) = self.read();
+            assert_eq!(kind, HELLO);
+            serde_json::from_slice(&hello).unwrap()
+        }
+    }
+
+    fn wait(what: &str, mut done: impl FnMut() -> bool) {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn input_goes_on_in_order_while_the_picture_is_stuck() {
+        for flow in [false, true] {
+            let fake = Fake::default();
+            fake.busy.store(true, Ordering::SeqCst);
+            let mut app = start(fake, (640, 480), flow);
+            assert_eq!(app.hello()["flow"].as_bool(), flow.then_some(true));
+            // Nobody reads: the first picture is stuck on its way out.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut sent = Vec::new();
+            for n in 0..300 {
+                let v = serde_json::json!({ "t": if n % 3 == 0 { "button" } else { "move" }, "n": n, "down": n % 2 == 0 });
+                app.says(v.clone());
+                sent.push((v, Instant::now()));
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            let applied = app.fake.applied.clone();
+            wait("the input is applied", || applied.lock().unwrap().len() == sent.len());
+            let applied = applied.lock().unwrap();
+            for ((want, at), (got, done)) in sent.iter().zip(applied.iter()) {
+                assert_eq!(want, got);
+                assert!(done.saturating_duration_since(*at) < Duration::from_millis(500));
+            }
+            drop(applied);
+            // And the app going away ends it, stuck or not.
+            let App { to, from, ended, .. } = app;
+            drop(to);
+            wait("the stream ends", || ended.is_finished());
+            assert_eq!(ended.join().unwrap(), 0);
+            drop(from);
+        }
+    }
+
+    #[test]
+    fn an_app_that_says_what_it_showed_is_never_far_behind() {
+        let fake = Fake::default();
+        fake.busy.store(true, Ordering::SeqCst);
+        let mut app = start(fake, (640, 480), true);
+        app.hello();
+        // Two at once to begin with, then none until one was shown.
+        assert_eq!((app.read().0, app.read().0), (TILES, TILES));
+        assert!(app.quiet(Duration::from_millis(300)));
+        app.says(serde_json::json!({ "t": "ack", "n": 2 }));
+        assert_eq!(app.read().0, TILES);
+        // What it sends then is the screen now, not one kept from before.
+        let looked = app.fake.looked.lock().unwrap().len();
+        assert!(looked <= 5, "{looked}");
+    }
+
+    #[test]
+    fn an_app_that_says_nothing_gets_every_picture() {
+        let fake = Fake::default();
+        fake.busy.store(true, Ordering::SeqCst);
+        let mut app = start(fake, (640, 480), false);
+        assert!(app.hello()["flow"].is_null());
+        for _ in 0..10 {
+            assert_eq!(app.read().0, TILES);
+        }
+    }
+
+    #[test]
+    fn hidden_nothing_is_sent_and_shown_again_it_catches_up_at_once() {
+        let mut app = start(Fake::default(), (640, 480), true);
+        app.hello();
+        assert_eq!(app.read().0, TILES);
+        app.says(serde_json::json!({ "t": "ack", "n": 1 }));
+        // Sharp, once it has been still.
+        assert_eq!(app.read().0, TILES);
+        app.says(serde_json::json!({ "t": "ack", "n": 2 }));
+        app.says(serde_json::json!({ "t": "watch", "on": false }));
+        std::thread::sleep(Duration::from_millis(50));
+        app.fake.shade.store(200, Ordering::SeqCst);
+        // It's looked at now and then all the same, and what changed is kept.
+        let before = app.fake.looked.lock().unwrap().len();
+        assert!(app.quiet(Duration::from_millis(2300)));
+        let looks = app.fake.looked.lock().unwrap().len() - before;
+        assert!((1..=3).contains(&looks), "{looks}");
+        let since = Instant::now();
+        app.says(serde_json::json!({ "t": "watch", "on": true }));
+        assert_eq!(app.read().0, TILES);
+        assert!(since.elapsed() < Duration::from_millis(200), "{:?}", since.elapsed());
+        // The screen gone is noticed while it's hidden too.
+        app.says(serde_json::json!({ "t": "watch", "on": false }));
+        app.fake.gone.store(true, Ordering::SeqCst);
+        wait("the stream ends", || app.ended.is_finished());
+        assert_eq!(app.ended.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_still_picture_ends_up_sharp_everywhere_a_part_at_a_time() {
+        let fake = Fake::default();
+        fake.busy.store(true, Ordering::SeqCst);
+        let mut app = start(fake, (1280, 1280), true);
+        app.hello();
+        let (mut n, mut shown) = (0, 0);
+        let mut rows = std::collections::HashSet::new();
+        let mut parts = 0;
+        // One noisy picture, then it's still: what comes from then on is sharp.
+        assert_eq!(app.read().0, TILES);
+        n += 1;
+        app.fake.busy.store(false, Ordering::SeqCst);
+        app.says(serde_json::json!({ "t": "ack", "n": n }));
+        while rows.len() < 20 {
+            let (kind, msg) = app.read();
+            assert_eq!(kind, TILES);
+            n += 1;
+            shown += 1;
+            assert!(shown < 60);
+            app.says(serde_json::json!({ "t": "ack", "n": n }));
+            let count = u16::from_be_bytes([msg[4], msg[5]]);
+            if count == 20 && rows.is_empty() && parts == 0 {
+                // (The one plain picture after the noise.)
+                parts += 1;
+                continue;
+            }
+            let mut o = 6;
+            for _ in 0..count {
+                rows.insert(u16::from_be_bytes([msg[o + 2], msg[o + 3]]));
+                o += 12 + u32::from_be_bytes([msg[o + 8], msg[o + 9], msg[o + 10], msg[o + 11]]) as usize;
+            }
+        }
+        assert!(app.quiet(Duration::from_millis(400)));
     }
 }

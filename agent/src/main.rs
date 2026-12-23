@@ -32,6 +32,7 @@ mod desktop;
 #[cfg(unix)]
 mod displays;
 mod monitors;
+mod pace;
 mod logs;
 mod ports;
 mod power;

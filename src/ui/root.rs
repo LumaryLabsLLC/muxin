@@ -1006,6 +1006,12 @@ impl Root {
                 self.desktops.insert(id.clone(), view);
             }
         }
+        // The ones not on this page send no pictures meanwhile. (A desktop in
+        // a window of its own is another view, and goes on.)
+        for (id, view) in &self.desktops {
+            let hidden = Some(id) != showing.as_ref();
+            view.update(cx, |view, _| view.set_hidden(hidden));
+        }
         // A session page types into its terminal, a desktop into the machine;
         // other pages take keys at the root.
         match self.route.clone() {

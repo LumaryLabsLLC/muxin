@@ -420,6 +420,9 @@ pub struct DesktopView {
     retry: Option<Task<()>>,
     /// Stopped while its window is closed, the picture kept (see `pause`).
     paused: bool,
+    /// Another page is showing: the stream stays open, and the machine sends
+    /// no pictures until this is back (see `set_hidden`).
+    hidden: bool,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -509,6 +512,7 @@ impl DesktopView {
             retries: 0,
             retry: None,
             paused: false,
+            hidden: false,
             changing: false,
             change_error: None,
             fitting: false,
@@ -723,6 +727,23 @@ impl DesktopView {
             self.resuming = true;
             self.start(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Another page is showing, or this one is again. The stream stays open
+    /// (starting one takes a second or so, and a Mac can refuse one just
+    /// after another ended), and what changed meanwhile comes at once when
+    /// it's back. An older agent goes on sending, as it always did.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if std::mem::replace(&mut self.hidden, hidden) != hidden {
+            self.say_watched();
+        }
+    }
+
+    fn say_watched(&self) {
+        // (Someone's shared desktop: they send one stream to everyone in.)
+        if let Some(remote) = &self.remote && matches!(**remote, Remote::Link(..)) {
+            remote.input(json!({ "t": "watch", "on": !self.hidden }));
         }
     }
 
@@ -1213,7 +1234,7 @@ impl DesktopView {
                         now
                     }
                 };
-                let (mut frames, what, asked) = loop {
+                let (mut frames, what, asked, answers) = loop {
                     if let Some(displays) = &displays {
                         if !display.is_empty() && display != "all" && !displays.iter().any(|d| d.id == display) {
                             display.clear();
@@ -1242,7 +1263,7 @@ impl DesktopView {
                     let width = wanted.unwrap_or(if matches!(network, Some("Local network" | "This computer")) { NATIVE } else { far });
                     let via = [Some(if link.transport() == "direct" { "Direct" } else { "Over ssh" }), network].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                     let (channel, frames) = link.open_channel();
-                    let request = json!({ "op": "desktop", "channel": channel, "fps": 30, "quality": 78, "max_width": width, "tiles": true, "display": display });
+                    let request = json!({ "op": "desktop", "channel": channel, "fps": 30, "quality": 78, "max_width": width, "tiles": true, "display": display, "flow": true });
                     let (asked, what) = (Instant::now(), format!("{} {} (channel {channel}, {via})", spec.name, if display.is_empty() { "desktop" } else { display.as_str() }));
                     tracing::info!("desktop {what}: asking{}", if from_memory { " (its monitors as last heard)" } else { "" });
                     // (A Mac's window may take a second try at starting: see mac_screen.m.)
@@ -1256,8 +1277,10 @@ impl DesktopView {
                         Ok(r) if r["ok"].as_bool() == Some(true) => {
                             let (w, h) = (r["width"].as_u64().unwrap_or(0) as u32, r["height"].as_u64().unwrap_or(0) as u32);
                             let note = r["note"].as_str().map(str::to_string);
+                            // Its agent waits to hear what was shown (an older one doesn't).
+                            let answers = (r["flow"].as_bool() == Some(true)).then(|| (link.clone(), channel));
                             let _ = tx.unbounded_send(Msg::Ready(Arc::new(Remote::Link(link.clone(), channel)), w, h, format!("{via}|{width}"), note, r));
-                            break (frames, what, asked);
+                            break (frames, what, asked, answers);
                         }
                         Ok(r) => {
                             link.close_channel(channel);
@@ -1289,6 +1312,15 @@ impl DesktopView {
                     }
                 };
                 let mut pictured = false;
+                // How many pictures it has shown, for an agent that waits to
+                // hear. (None at first, at once: that's how long word takes.)
+                let mut shown = 0u64;
+                let say = |shown: u64| {
+                    if let Some((link, channel)) = &answers {
+                        link.send(*channel, INPUT, &serde_json::to_vec(&json!({ "t": "ack", "n": shown })).unwrap_or_default());
+                    }
+                };
+                say(shown);
                 while let Some((kind, bytes)) = frames.recv().await {
                     if kind == META {
                         if let Ok(meta) = serde_json::from_slice::<Value>(&bytes)
@@ -1307,6 +1339,9 @@ impl DesktopView {
                     let changed = tokio::task::spawn_blocking(move || if kind == TILES { paint_tiles(&canvas, &bytes) } else { paint_frame(&canvas, &bytes) })
                         .await
                         .unwrap_or(false);
+                    // Said for every one, painted or not: the machine counts them.
+                    shown += 1;
+                    say(shown);
                     if changed && !std::mem::replace(&mut pictured, true) {
                         tracing::info!("desktop {what}: first picture after {:?}", asked.elapsed());
                     }
@@ -1338,6 +1373,9 @@ impl DesktopView {
                                     this.app = Some(AppShown { title: info["title"].as_str().unwrap_or_default().to_string(), scale: (scale * shrunk) as f32 });
                                 }
                                 this.remote = Some(remote);
+                                if this.hidden {
+                                    this.say_watched();
+                                }
                                 this.size = (w, h);
                                 this.state = State::Live;
                                 this.retries = 0;
@@ -2262,6 +2300,8 @@ fn paint_frame(canvas: &std::sync::Mutex<Canvas>, msg: &[u8]) -> bool {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // (Drawn, so it's looked at, whatever the window thought.)
+        self.set_hidden(false);
         self.follow_fit(window, cx);
         let theme = cx.theme();
         let frame = self.frame.clone();

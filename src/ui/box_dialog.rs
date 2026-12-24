@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription, Window, actions, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription, Window, actions, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{DialogEvent, MODAL_CHROME, error_line, field, footer, frame};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle};
@@ -649,7 +650,7 @@ impl Render for BoxDialog {
             )
         });
 
-        let body_max = (f32::from(window.viewport_size().height) - MODAL_CHROME).max(220.);
+        let body_max = (points(window.viewport_size().height) - MODAL_CHROME).max(220.);
         let fields = div()
             .flex()
             .flex_col()

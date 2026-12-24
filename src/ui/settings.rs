@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, App, Context, Entity, Focusable, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, Focusable, SharedString, Subscription, Task, Window, div, prelude::*};
 
 mod cloud;
 mod ipads;
@@ -11,6 +11,7 @@ mod prompts;
 mod shell;
 
 
+use crate::ui::zoom::{points, px};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, card, icon, mono, section_title};
 use super::theme::{self as theme_mod, ActiveTheme, Appearance, mono_font, Mode, Theme};
@@ -822,8 +823,8 @@ impl SettingsPage {
             .border_1()
             .border_color(theme.border_variant)
             .font_family(family.clone())
-            .text_size(px(size))
-            .line_height(px(line_px))
+            .text_size(gpui::px(size))
+            .line_height(gpui::px(line_px))
             .text_color(theme.text)
             .child(div().child("~/code/api $ claude \"fix the flaky test\""))
             .child(div().text_color(theme.success).child("⏺ Read(e2e/checkout.spec.ts)"))
@@ -923,12 +924,34 @@ impl SettingsPage {
                             .children(modes),
                     ),
             )
+            .child(self.zoom_row(theme, &appearance, cx))
             .child(kit::label(theme, "Dark themes").text_size(px(12.)).text_color(theme.text_muted))
             .child(dark_grid)
             .child(kit::label(theme, "Light themes").text_size(px(12.)).text_color(theme.text_muted))
             .child(light_grid)
             .child(kit::label(theme, "Icons").text_size(px(12.)).text_color(theme.text_muted))
             .child(self.icon_styles(theme, &appearance, cx))
+    }
+
+    /// The interface's size, a step at a time.
+    fn zoom_row(&self, theme: &Theme, appearance: &Appearance, cx: &mut Context<Self>) -> impl IntoElement {
+        use super::zoom;
+        let now = zoom::allowed(appearance.zoom);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(kit::label(theme, "Interface size").text_size(px(12.)).text_color(theme.text_muted))
+                    .child(div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Terminals have their own text size, in Terminal.")),
+            )
+            .children((now != zoom::DEFAULT).then(|| Button::new("zoom-reset", "Reset").style(ButtonStyle::Ghost).on_click(cx.listener(|_, _, _, cx| theme_mod::set_zoom(cx, zoom::DEFAULT)))))
+            .child(Button::icon_only(("zoom", 0usize), "minus").on_click(cx.listener(|_, _, _, cx| theme_mod::step_zoom(cx, false))))
+            .child(div().w(px(56.)).flex().justify_center().font_family(mono_font()).text_size(px(12.5)).child(format!("{now}%")))
+            .child(Button::icon_only(("zoom", 1usize), "plus").on_click(cx.listener(|_, _, _, cx| theme_mod::step_zoom(cx, true))))
     }
 
     /// One card per icon style, each drawn in its own style.
@@ -1423,7 +1446,7 @@ impl Render for SettingsPage {
         // has), the others show just their icons, their names on hover.
         let page_width = {
             let a = cx.global::<Appearance>();
-            f32::from(window.viewport_size().width) - if a.sidebar_hidden { 0. } else { a.sidebar_width } - 56.
+            points(window.viewport_size().width) - if a.sidebar_hidden { 0. } else { a.sidebar_width } - 56.
         };
         let full_width: f32 = SettingsTab::ALL.iter().map(|t| t.label().chars().count() as f32 * 7.3 + 41.).sum::<f32>() + 30.;
         let compact = page_width < full_width;
@@ -1590,7 +1613,7 @@ impl SettingsPage {
                 row(sc.label.into()).child(reset).child(chip).into_any_element()
             })
             .collect();
-        let fixed = row("Terminal text size".into()).child(kit::kbd(theme, "⌘+  ⌘−  ⌘0"));
+        let fixed = row("Text size, in a terminal".into()).child(kit::kbd(theme, "⌘+  ⌘−  ⌘0"));
 
         div()
             .flex()

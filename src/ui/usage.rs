@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use chrono::{Duration as Ago, Local, NaiveDate};
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, relative};
 
+use crate::ui::zoom::px;
 use super::github::Load;
 use super::kit::{self, Button, card, section_title, spinner};
 use super::overview::page;

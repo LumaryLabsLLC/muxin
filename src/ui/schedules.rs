@@ -2,8 +2,9 @@
 //! set times (kept and run there; see fleet/schedules.rs), with each one's
 //! runs and their output.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::github::Load;
 use super::kit::{self, Button, ButtonStyle, card, icon, section_title, spinner};
 use super::overview::page;

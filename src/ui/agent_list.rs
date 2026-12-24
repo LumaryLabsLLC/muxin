@@ -4,8 +4,9 @@
 //! own, and Settings › General › Agents turns it off. The order and the tree's
 //! lines are fleet::sessions::list's.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::kit;
 use super::root::{Root, Route};
 use super::sessions::mark_view;
@@ -66,7 +67,7 @@ impl Root {
             .collect();
         // Its own scrolling, up to a share of the window: it stays in view
         // however long the machines above it get.
-        let max_h = (f32::from(window.viewport_size().height) * 0.4).max(ROW_H * 3.);
+        let max_h = (points(window.viewport_size().height) * 0.4).max(ROW_H * 3.);
         Some(
             div()
                 .flex()

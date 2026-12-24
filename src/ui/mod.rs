@@ -51,6 +51,7 @@ mod usage;
 mod vm_dialog;
 mod themes;
 mod workspaces;
+mod zoom;
 mod root;
 
 use std::sync::Arc;

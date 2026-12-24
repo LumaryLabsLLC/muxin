@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{DialogEvent, MODAL_CHROME, error_line, field, footer, frame};
 use super::github::Load;
 use super::input::{InputEvent, TextInput};
@@ -243,7 +244,7 @@ impl Render for CloudDialog {
             Some(s) => format!("Create · ${:.0}/mo", s.price_monthly),
             None => "Create".into(),
         };
-        let body_max = (f32::from(window.viewport_size().height) - MODAL_CHROME).max(220.);
+        let body_max = (points(window.viewport_size().height) - MODAL_CHROME).max(220.);
         let fields = div()
             .flex()
             .flex_col()

@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::dialogs::{DialogEvent, field, footer, frame};
 use super::kit::{self, Button, ButtonStyle};
 use super::theme::ActiveTheme;

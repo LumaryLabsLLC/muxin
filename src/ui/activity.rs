@@ -3,8 +3,9 @@
 //! commands agents ran in workspaces — with the selected item's output.
 
 use chrono::{DateTime, Utc};
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::detail::op_status_icon;
 use super::format;
 use super::kit::{self, Button, card, icon};

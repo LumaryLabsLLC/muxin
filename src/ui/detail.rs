@@ -1,7 +1,8 @@
 //! Machine and runner pages, where runners are installed and controlled.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, chip, icon, kv, meter, pill, section_title};
 use super::overview::page;

@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::ui::zoom::px;
 use super::desktop::DesktopView;
 use super::dialogs::{DialogEvent, error_line, field, footer, frame};
 use super::input::{InputEvent, TextInput};

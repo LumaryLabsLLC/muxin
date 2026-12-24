@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{DialogEvent, MODAL_CHROME, error_line, field, footer, frame};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle};
@@ -287,7 +288,7 @@ impl Render for ScheduleDialog {
             }
         };
         let when = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().gap(px(6.)).children(every_chips)).child(detail);
-        let body_max = (f32::from(window.viewport_size().height) - MODAL_CHROME).max(220.);
+        let body_max = (points(window.viewport_size().height) - MODAL_CHROME).max(220.);
         let fields = div()
             .flex()
             .flex_col()

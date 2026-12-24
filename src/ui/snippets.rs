@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::dialogs::{ConfirmDialog, DialogEvent, error_line, field, footer, frame};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, card, section_title};

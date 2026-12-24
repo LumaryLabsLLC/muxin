@@ -2,8 +2,9 @@
 //! request, review, ...) types into an agent. Any can be changed; Muxin's
 //! own comes back with Reset. Kept in `[settings.prompts]` in config.toml.
 
-use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::SettingsPage;
 use crate::fleet::sessions::actions::{ACTIONS, SessionAction};
 use crate::ui::input::{InputEvent, TextInput};

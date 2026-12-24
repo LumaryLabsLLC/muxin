@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, ClipboardItem, Context, Entity, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, FocusHandle, Focusable, FontWeight, ListHorizontalSizingBehavior, ScrollStrategy, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
 use serde_json::json;
 
+use crate::ui::zoom::{points, px};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, icon, spinner};
 use super::theme::{ActiveTheme, mono_font};
@@ -443,8 +444,8 @@ impl LogsView {
             return None;
         }
         let offset = self.scroll.0.borrow().base_handle.offset();
-        let y = f32::from(p.y - bounds.origin.y - offset.y) - LIST_PAD_Y;
-        let x = f32::from(p.x - bounds.origin.x - offset.x) - LINE_PAD_X;
+        let y = points(p.y - bounds.origin.y - offset.y) - LIST_PAD_Y;
+        let x = points(p.x - bounds.origin.x - offset.x) - LINE_PAD_X;
         let row = ((y / LINE_H).floor().max(0.) as usize).min(self.shown.len() - 1);
         let len = self.lines[self.shown[row]].chars().count();
         let col = ((x / self.char_w).round().max(0.) as usize).min(len);
@@ -534,7 +535,7 @@ impl Render for LogsView {
         // A character's width in the log's font, for picking text with the mouse.
         let ts = window.text_system();
         let font_id = ts.resolve_font(&gpui::font(mono_font()));
-        self.char_w = ts.advance(font_id, px(12.), 'm').map(|s| f32::from(s.width)).unwrap_or(7.2);
+        self.char_w = ts.advance(font_id, px(12.), 'm').map(|s| points(s.width)).unwrap_or(7.2);
         // The filter, as typed (refiltered when it changes; see the subscription).
         let typed = self.filter.read(cx).text().trim().to_lowercase();
         if typed != self.filter_cache {

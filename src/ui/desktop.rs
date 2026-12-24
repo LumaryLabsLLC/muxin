@@ -12,10 +12,11 @@ use futures::StreamExt;
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, InputHandler, SharedString, Corners, FocusHandle, Focusable, KeyBinding, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Task, UTF16Selection, Window, canvas, div,
-    prelude::*, px,
+    prelude::*,
 };
 use serde_json::{Value, json};
 
+use crate::ui::zoom::{points, px};
 use super::desktop_keys::{self, Mods, Os, ReleaseKey};
 use super::kit::{self, Button, ButtonStyle, spinner};
 use super::terminal::{ime::Composition, keys};
@@ -754,7 +755,7 @@ impl DesktopView {
 
     /// How wide it was last drawn (its toolbar is as wide): None before then.
     pub fn width(&self) -> Option<f32> {
-        self.area.get().map(|b| f32::from(b.size.width))
+        self.area.get().map(|b| points(b.size.width))
     }
 
     /// Whether its toolbar is narrow: its buttons show as icons then.
@@ -1480,8 +1481,8 @@ impl DesktopView {
             return Vec::new();
         }
         let theme = cx.theme();
-        let scale = f32::from(rect.size.width) / all.width as f32;
-        let (ox, oy) = (f32::from(rect.origin.x - area.origin.x), f32::from(rect.origin.y - area.origin.y));
+        let scale = points(rect.size.width) / all.width as f32;
+        let (ox, oy) = (points(rect.origin.x - area.origin.x), points(rect.origin.y - area.origin.y));
         displays
             .iter()
             .filter(|d| d.id != "all")
@@ -1921,7 +1922,7 @@ impl DesktopView {
         let theme = cx.theme();
         const WIDTH: f32 = 216.;
         // Under its button, inside the picture.
-        let left = self.area.get().map_or(8., |area| (f32::from(at.x - area.origin.x) - WIDTH / 2.).min(f32::from(area.size.width) - WIDTH - 8.).max(8.));
+        let left = self.area.get().map_or(8., |area| (points(at.x - area.origin.x) - WIDTH / 2.).min(points(area.size.width) - WIDTH - 8.).max(8.));
         let row = |id: SharedString, label: String, note: String, on: bool| {
             div()
                 .id(id)
@@ -2014,7 +2015,7 @@ impl DesktopView {
         let theme = cx.theme();
         const WIDTH: f32 = 228.;
         // Under its button, inside the picture.
-        let left = self.area.get().map_or(8., |area| (f32::from(at.x - area.origin.x) - WIDTH / 2.).min(f32::from(area.size.width) - WIDTH - 8.).max(8.));
+        let left = self.area.get().map_or(8., |area| (points(at.x - area.origin.x) - WIDTH / 2.).min(points(area.size.width) - WIDTH - 8.).max(8.));
         let windows = self.platform.starts_with("windows");
         let rows = desktop_keys::menu(&self.platform, self.mac).into_iter().enumerate().map(|(i, combo)| {
             div()
@@ -2327,8 +2328,8 @@ impl Render for DesktopView {
                 let s = (bw / w).min(bh / h);
                 let (dw, dh) = (w * s, h * s);
                 let rect = Bounds::new(
-                    gpui::point(bounds.origin.x + px((bw - dw) / 2.), bounds.origin.y + px((bh - dh) / 2.)),
-                    gpui::size(px(dw), px(dh)),
+                    gpui::point(bounds.origin.x + gpui::px((bw - dw) / 2.), bounds.origin.y + gpui::px((bh - dh) / 2.)),
+                    gpui::size(gpui::px(dw), gpui::px(dh)),
                 );
                 shown.set(Some(rect));
                 let _ = window.paint_image(rect, Corners::default(), frame, 0, false);
@@ -2838,6 +2839,7 @@ pub struct DesktopWindow {
 
 impl Render for DesktopWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::zoom::apply(window);
         if self.app {
             return div().relative().size_full().bg(gpui::black()).child(self.view.clone()).children(super::frame::resize_edges(window)).into_any_element();
         }
@@ -2863,7 +2865,7 @@ impl Render for DesktopWindow {
             // far as the mouse goes (it moves the window, and a double click
             // zooms it, as on any window there).
             .when(cfg!(target_os = "macos") && !full, |d| {
-                d.child(div().id("desktop-title").flex_none().h(px(28.)).on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| super::title_bar_press(e, window)))
+                d.child(div().id("desktop-title").flex_none().h(gpui::px(28.)).on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| super::title_bar_press(e, window)))
             })
             .child(
                 div()
@@ -2892,12 +2894,12 @@ pub fn open_window(
     closed: Option<Rc<dyn Fn(&mut App)>>,
     cx: &mut App,
 ) -> Option<gpui::WindowHandle<DesktopWindow>> {
-    let bounds = Bounds::centered(on, gpui::size(px(1440.), px(900.)), cx);
+    let bounds = Bounds::centered(on, gpui::size(gpui::px(1440.), gpui::px(900.)), cx);
     let title = format!("{name} · Desktop");
     let options = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
         titlebar: Some(gpui::TitlebarOptions { title: Some(title.clone().into()), appears_transparent: cfg!(target_os = "macos"), traffic_light_position: None }),
-        window_min_size: Some(gpui::size(px(480.), px(320.))),
+        window_min_size: Some(gpui::size(gpui::px(480.), gpui::px(320.))),
         app_id: Some("muxin".into()),
         window_decorations: super::frame::requested(),
         // (Its bounds are counted from that screen's corner.)
@@ -2971,13 +2973,13 @@ fn fit_on_screen(window: &Window, cx: &App, (w, h): (f32, f32)) -> (f32, f32) {
 /// that moves this window, and resizing either one resizes the other.
 pub fn open_app_window(engine: Arc<Engine>, machine_id: String, app: crate::fleet::desktop::AppWindowInfo, machine_name: String, cx: &mut App) {
     // Its size there (until its stream says how much Windows scales it up).
-    let guess = gpui::size(px((app.width as f32).clamp(480., 1600.)), px((app.height as f32).clamp(320., 1000.)));
+    let guess = gpui::size(gpui::px((app.width as f32).clamp(480., 1600.)), gpui::px((app.height as f32).clamp(320., 1000.)));
     let bounds = Bounds::centered(None, guess, cx);
     let title = format!("{} · {machine_name}", app.title);
     let options = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
         titlebar: Some(gpui::TitlebarOptions { title: Some(title.clone().into()), appears_transparent: cfg!(target_os = "macos"), traffic_light_position: None }),
-        window_min_size: Some(gpui::size(px(320.), px(240.))),
+        window_min_size: Some(gpui::size(gpui::px(320.), gpui::px(240.))),
         app_id: Some("muxin".into()),
         window_decorations: super::frame::requested(),
         ..Default::default()
@@ -3019,7 +3021,7 @@ pub fn open_app_window(engine: Arc<Engine>, machine_id: String, app: crate::flee
                 if follow {
                     this.settling = Some(std::time::Instant::now() + Duration::from_millis(800));
                     let (w, h) = fit_on_screen(window, cx, (w, h));
-                    window.resize(gpui::size(px(w), px(h)));
+                    window.resize(gpui::size(gpui::px(w), gpui::px(h)));
                 }
             });
             // Resized here: the same there, once the resizing stops.

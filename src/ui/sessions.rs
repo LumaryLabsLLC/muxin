@@ -5,8 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AnyElement, App, ClipboardItem, Context, Focusable, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClipboardItem, Context, Focusable, FontWeight, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::dialogs::{ConfirmDialog, NewSessionDialog};
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, icon, section_title, spinner};
@@ -105,13 +106,13 @@ impl Root {
     fn fit_area(&self, id: &str, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> (u16, u16) {
         let viewport = window.viewport_size();
         let sidebar = if self.sidebar_hidden { 0. } else { self.sidebar_width };
-        let mut width = f32::from(viewport.width) - sidebar;
+        let mut width = f32::from(viewport.width - px(sidebar));
         if self.page_split(id).is_some() {
             width *= self.split_ratio;
         }
-        let height = f32::from(viewport.height) - CHROME_HEIGHT;
+        let height = f32::from(viewport.height - px(CHROME_HEIGHT));
         // A pane: its share, less its border and title bar.
-        let (width, height) = if (w, h) == (1., 1.) && self.pane_layout(id).is_none() { (width, height) } else { (width * w - 2., height * h - 26.) };
+        let (width, height) = if (w, h) == (1., 1.) && self.pane_layout(id).is_none() { (width, height) } else { (width * w - 2., height * h - f32::from(px(26.))) };
         TerminalView::fit(width, height, window, cx)
     }
 
@@ -122,7 +123,7 @@ impl Root {
     /// Starts a session, then shows `then` (what to do in it), if any.
     pub(super) fn start_session_then(&mut self, mut req: StartSession, then: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        let (cols, rows) = TerminalView::fit(f32::from(viewport.width) - self.sidebar_width, f32::from(viewport.height) - CHROME_HEIGHT, window, cx);
+        let (cols, rows) = TerminalView::fit(f32::from(viewport.width - px(self.sidebar_width)), f32::from(viewport.height - px(CHROME_HEIGHT)), window, cx);
         req.cols = cols;
         req.rows = rows;
         let agent = crate::fleet::sessions::agent(&req.agent).map(|a| a.name).unwrap_or("Session");

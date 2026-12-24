@@ -696,10 +696,11 @@ pub struct SshHostsResponse {
     /// Computers on the user's tailnet (when Tailscale is installed and on
     /// here), online ones first.
     pub tailnet: Vec<TailnetHost>,
-    /// Computers on this local network that aren't in Muxin yet: ones
-    /// answering ssh (`ssh: true`, add by `host`), and Macs with Remote Login
+    /// What's on this local network and isn't in Muxin yet: computers
+    /// answering ssh (`ssh: true`, add by `host`), Macs with Remote Login
     /// off or Windows PCs with OpenSSH Server off (`ssh: false`, `mac` or
-    /// `windows`: it needs turning on there first).
+    /// `windows`: it needs turning on there first), and switches, routers,
+    /// access points and firewalls (`kind` "network" or "firewall": they can't be added).
     pub network: Vec<crate::fleet::discover::NetworkHost>,
 }
 
@@ -723,12 +724,14 @@ pub struct TailnetHost {
 
 /// Made-up suggestions for the demo's Add machine dialog.
 fn demo_ssh_hosts() -> SshHostsResponse {
+    use crate::fleet::discover::Kind;
     let tail = |name: &str, os: &str| TailnetHost { name: name.into(), host: format!("{name}.tail0000.ts.net"), dns_name: format!("{name}.tail0000.ts.net."), os: os.into(), online: true, machine_id: None };
-    let net = |name: &str, ssh: bool, mac: bool, windows: bool| crate::fleet::discover::NetworkHost { name: name.into(), host: format!("{name}.local"), addresses: vec!["192.168.1.60".into()], ssh, mac, windows };
+    let net = |name: &str, ssh: bool, mac: bool, windows: bool| crate::fleet::discover::NetworkHost { name: name.into(), host: format!("{name}.local"), addresses: vec!["192.168.1.60".into()], ssh, mac, windows, kind: None, make: None };
+    let gear = |name: &str, kind, make| crate::fleet::discover::NetworkHost { host: format!("{name}.lan"), kind: Some(kind), make: Some(make), ..net(name, true, false, false) };
     SshHostsResponse {
         hosts: vec!["build-box".into(), "gpu-rig".into(), "nas".into()],
         tailnet: vec![tail("studio", "macOS"), tail("render-01", "linux")],
-        network: vec![net("living-room-mac", false, true, false), net("pi-garage", true, false, false), net("GAMING-PC", false, false, true)],
+        network: vec![net("living-room-mac", false, true, false), net("pi-garage", true, false, false), net("GAMING-PC", false, false, true), gear("core-switch", Kind::Network, "Cisco"), gear("edge", Kind::Firewall, "Fortinet")],
     }
 }
 
@@ -1242,13 +1245,13 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
     let hosts = crate::ops::ssh_hosts();
     // Listening on the local network takes a moment; do it meanwhile.
     let listening = tokio::task::spawn_blocking(|| crate::fleet::discover::browse(Duration::from_millis(2500)));
-    // Windows PCs announce nothing there: they're asked meanwhile.
-    let asking = tokio::spawn(crate::fleet::discover::windows_pcs());
+    // Much announces nothing there: it's asked meanwhile.
+    let asking = tokio::spawn(crate::fleet::discover::ask_around());
+    // Where each alias really goes, to list a device under the user's own
+    // name for it.
+    let resolved: Vec<(String, Option<String>)> = futures::future::join_all(hosts.iter().map(|h| async move { (h.clone(), ssh_hostname(h).await) })).await;
     let mut tailnet = Vec::new();
     if let Some(t) = crate::fleet::tailscale::status().await.filter(|t| t.running()) {
-        // Where each alias really goes, to list a device under the user's own
-        // name for it.
-        let resolved: Vec<(String, Option<String>)> = futures::future::join_all(hosts.iter().map(|h| async move { (h.clone(), ssh_hostname(h).await) })).await;
         let snap = engine.current();
         for p in t.peers.iter().filter(|p| p.is_computer()) {
             let alias = resolved
@@ -1270,14 +1273,14 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
     }
     // What's on this network, minus this computer, the fleet, and the tailnet's list.
     let me = crate::config::local_hostname().to_ascii_lowercase();
-    // This computer by its address too: its Bonjour name can differ from its hostname.
-    let my_ip = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("1.1.1.1:53").and_then(|_| s.local_addr())).map(|a| a.ip().to_string()).ok();
+    // This computer by its addresses too: its Bonjour name can differ from its hostname.
+    let my_ips: Vec<String> = crate::fleet::discover::my_addresses().iter().map(|ip| ip.to_string()).collect();
     let snap = engine.current();
     let short = |s: &str| s.trim_end_matches('.').trim_end_matches(".local").to_ascii_lowercase();
-    let found = crate::fleet::discover::with_windows(listening.await.unwrap_or_default(), asking.await.unwrap_or_default());
+    let found = crate::fleet::discover::with_asked(listening.await.unwrap_or_default(), asking.await.unwrap_or_default());
     let network = found
         .into_iter()
-        .filter(|n| short(&n.host) != me && short(&n.name) != me && !my_ip.as_ref().is_some_and(|ip| n.addresses.contains(ip)))
+        .filter(|n| short(&n.host) != me && short(&n.name) != me && !n.addresses.iter().any(|ip| my_ips.contains(ip)))
         .filter(|n| {
             !snap.machines.iter().any(|m| {
                 // A machine added by its address too ("adib@192.168.1.7").
@@ -1285,6 +1288,8 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
                 host == short(&n.host) || n.addresses.contains(&host) || m.probe.as_ref().and_then(|p| p.hostname.as_deref()).is_some_and(|h| short(h) == short(&n.host) || short(h) == short(&n.name))
             })
         })
+        // One the user has an alias for is in `hosts` already.
+        .filter(|n| !n.ssh || !resolved.iter().filter_map(|(_, to)| to.as_ref()).any(|to| n.addresses.contains(to) || short(to) == short(&n.host)))
         .filter(|n| !tailnet.iter().any(|t| t.name.eq_ignore_ascii_case(&n.name) || short(&t.dns_name).split('.').next() == Some(short(&n.host).as_str())))
         .collect();
     SshHostsResponse { hosts, tailnet, network }

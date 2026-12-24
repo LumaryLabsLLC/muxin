@@ -1832,7 +1832,7 @@ fn main() -> ExitCode {
                 out.push_str("\nOn this network:\n");
                 for n in &h.network {
                     let note = match (n.ssh, n.windows) {
-                        (true, _) => String::new(),
+                        (true, _) => n.equipment().map(|what| format!("  (a {what}: Muxin can't run there, use ssh)")).unwrap_or_default(),
                         (false, true) => format!("  (a Windows PC with OpenSSH Server off: in PowerShell as administrator there, {})", crate::fleet::discover::OPENSSH_ON),
                         (false, false) => "  (a Mac with Remote Login off: turn it on in System Settings › General › Sharing)".to_string(),
                     };

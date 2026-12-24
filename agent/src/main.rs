@@ -34,6 +34,7 @@ mod displays;
 mod monitors;
 mod pace;
 mod logs;
+mod memory;
 mod ports;
 mod power;
 mod procs;

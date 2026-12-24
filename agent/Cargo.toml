@@ -28,6 +28,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macro
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xtest", "shm", "xfixes", "randr", "composite"] }
 
+# The Linux builds' allocator (src/memory.rs says why).
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", features = ["v2", "override", "no_thp"] }
+
 # The console in raw mode for `attach`, on Windows.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

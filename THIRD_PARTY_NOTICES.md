@@ -15,6 +15,7 @@ must ship with every copy of Muxin.
 | GPUI (Zed Industries) | Apache-2.0 | <https://github.com/zed-industries/zed> |
 | alacritty_terminal (terminal emulation, in the app and the agent) | Apache-2.0 | <https://github.com/alacritty/alacritty> |
 | portable-pty (WezTerm; terminals in `muxen-agent`) | MIT | <https://github.com/wezterm/wezterm> |
+| mimalloc (Microsoft; the Linux `muxen-agent`'s memory allocator) | MIT | <https://github.com/microsoft/mimalloc> |
 | Agent logos (`assets/icons/agent-*.svg`), SVGs from LobeHub Icons | MIT | <https://github.com/lobehub/lobe-icons> |
 | Pi logo (`assets/icons/agent-pi.svg`), from Pi's press kit (Earendil) | trademark of its owner | <https://pi.dev/press-kit> |
 | Droid logo (`assets/icons/agent-droid.svg`), Factory's mark from its site's icon | trademark of its owner | <https://factory.com> |

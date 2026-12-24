@@ -109,9 +109,10 @@ pub struct AddMachineDialog {
     /// Computers on this network that aren't in Muxin yet; still looking while None.
     network: Option<Vec<crate::fleet::discover::NetworkHost>>,
     /// What to do before a picked machine can be added (a Mac with Remote
-    /// Login off, a Windows PC with OpenSSH off), and a command for it to copy.
+    /// Login off, a Windows PC with OpenSSH off) or instead of adding it (a
+    /// switch, a firewall), and a command for it to copy.
     note: Option<String>,
-    note_copy: Option<&'static str>,
+    note_copy: Option<String>,
     /// A share link pasted where a machine goes: joined instead.
     share_link: Option<String>,
     /// Connect to it directly once it answers (starts as the setting says).
@@ -267,28 +268,36 @@ impl Render for AddMachineDialog {
         })
         .child({
             // What's on this network: ready to add, or a Mac that needs Remote
-            // Login, or a Windows PC that needs OpenSSH Server.
+            // Login, or a Windows PC that needs OpenSSH Server, or network
+            // equipment, which Muxin can only point to.
             let chips: Vec<AnyElement> = self
                 .network
                 .iter()
                 .flatten()
-                .take(16)
+                .take(32)
                 .enumerate()
                 .map(|(i, n)| {
                     let (host, name, ssh, windows) = (n.host.clone(), n.name.clone(), n.ssh, n.windows);
+                    let equipment = n.equipment();
                     let label = match (ssh, windows) {
-                        (true, _) => n.host.clone(),
+                        (true, _) => equipment.as_ref().map_or_else(|| n.host.clone(), |what| format!("{} · {what}", n.name)),
                         (false, true) => format!("{} · OpenSSH off", n.name),
                         (false, false) => format!("{} · Remote Login off", n.name),
                     };
-                    let glyph = if windows { "monitor" } else if n.mac { "laptop" } else { "server" };
+                    let glyph = if equipment.is_some() { "network" } else if windows { "monitor" } else if n.mac { "laptop" } else { "server" };
                     suggestion(&theme, SharedString::from(format!("sugg-net-{i}")), label, glyph)
-                        .when(!ssh, |d| d.text_color(theme.text_placeholder))
+                        .when(!ssh || equipment.is_some(), |d| d.text_color(theme.text_placeholder))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(what) = &equipment {
+                                this.note = Some(format!("{name} looks like a {what}. Muxin can't run on those. Reach it from a terminal, with your user name there:"));
+                                this.note_copy = Some(format!("ssh {host}"));
+                                cx.notify();
+                                return;
+                            }
                             this.pick(host.clone(), name.clone(), cx);
                             if !ssh && windows {
                                 this.note = Some(format!("Turn on OpenSSH Server on {name} and let it in from this network: run this in PowerShell as administrator there."));
-                                this.note_copy = Some(crate::fleet::discover::OPENSSH_ON);
+                                this.note_copy = Some(crate::fleet::discover::OPENSSH_ON.to_string());
                             } else if !ssh {
                                 this.note = Some(format!("Turn on Remote Login on {name}: Settings › General › Sharing."));
                             }
@@ -299,19 +308,19 @@ impl Render for AddMachineDialog {
                 .collect();
             let body = match &self.network {
                 None => div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(theme.text_placeholder).child(kit::spinner("net-spin", 11., theme.text_placeholder)).child("Looking on this network…").into_any_element(),
-                Some(n) if n.is_empty() => div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Nothing else found. Macs show up once Remote Login is on, Windows PCs once OpenSSH Server is.").into_any_element(),
+                Some(n) if n.is_empty() => div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Nothing else found. Linux machines show up once ssh is on, Macs once Remote Login is, Windows PCs once OpenSSH Server is.").into_any_element(),
                 Some(_) => div().flex().flex_wrap().gap(px(6.)).children(chips).into_any_element(),
             };
             div().flex().flex_col().gap(px(6.)).child(label(&theme, "On this network")).child(body)
         })
         .children(self.note.clone().map(|n| {
-            let copy = self.note_copy.map(|command| {
+            let copy = self.note_copy.clone().map(|command| {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w(px(0.)).px(px(10.)).py(px(6.)).rounded(kit::corner(6.)).bg(theme.element).font_family(mono_font()).text_size(px(11.5)).text_color(theme.text).child(command))
-                    .child(Button::new("am-note-copy", "Copy").icon("copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_string()))))
+                    .child(div().flex_1().min_w(px(0.)).px(px(10.)).py(px(6.)).rounded(kit::corner(6.)).bg(theme.element).font_family(mono_font()).text_size(px(11.5)).text_color(theme.text).child(command.clone()))
+                    .child(Button::new("am-note-copy", "Copy").icon("copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()))))
             });
             div()
                 .flex()

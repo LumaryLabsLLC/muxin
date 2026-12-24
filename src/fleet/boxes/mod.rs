@@ -155,6 +155,9 @@ pub struct BoxInfo {
     /// What its work changed: branch, files, commits, pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitStatus>,
+    /// Its pull request is watched (see fleet::sessions::watch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watching_pr: Option<super::sessions::watch::WatchStatus>,
 }
 
 /// The box a session belongs to: its agent's (named as the box) or one of

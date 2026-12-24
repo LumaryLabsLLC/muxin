@@ -86,6 +86,8 @@ struct State {
     git_looked: HashMap<String, Instant>,
     /// Branches' pull requests, by (repository, branch), and when GitHub was asked.
     pulls: HashMap<(String, String), (Instant, Option<crate::github::hub::BranchPull>)>,
+    /// Pull requests sessions and boxes are watching, as the window last said (see sessions::watch).
+    pr_watches: HashMap<String, sessions::watch::WatchStatus>,
     /// Machines on the user's tailnet, as Tailscale last saw them (see roaming.rs).
     tailnet: HashMap<String, super::model::TailnetDevice>,
     /// Tailscale on this computer; None until read, or when it isn't installed.
@@ -220,6 +222,7 @@ impl Engine {
             git: HashMap::new(),
             git_looked: HashMap::new(),
             pulls: HashMap::new(),
+            pr_watches: HashMap::new(),
             tailnet: persisted.tailnet,
             tailscale: None,
             droplets: persisted.droplets,
@@ -958,6 +961,16 @@ impl Engine {
             return;
         }
         st.git.insert(machine_id.to_string(), found);
+        self.publish(&mut st);
+    }
+
+    /// The watched pull requests, by session (or box) id.
+    pub(crate) fn set_pr_watches(&self, watches: HashMap<String, sessions::watch::WatchStatus>) {
+        let mut st = self.state.lock().unwrap();
+        if st.pr_watches == watches {
+            return;
+        }
+        st.pr_watches = watches;
         self.publish(&mut st);
     }
 
@@ -1749,6 +1762,7 @@ impl Engine {
                     }
                     s.busy &= !offline;
                     s.git = git.and_then(|g| g.iter().find(|(path, _)| *path == s.cwd)).map(|(_, status)| status.clone());
+                    s.watching_pr = st.pr_watches.get(&sessions::watch::key(&s)).cloned().or(s.watching_pr);
                     s
                 }));
                 // A box shows its agent's session: working, waiting, its git.
@@ -1759,6 +1773,7 @@ impl Engine {
                     b.agent_state = session.map(|s| if offline && s.state == "working" { "idle".to_string() } else { s.state.clone() });
                     b.attention = session.and_then(|s| st.attention.get(&s.id).cloned());
                     b.git = git.and_then(|g| g.iter().find(|(path, _)| *path == b.path)).map(|(_, status)| status.clone());
+                    b.watching_pr = st.pr_watches.get(&b.id).cloned();
                     b
                 }));
             }

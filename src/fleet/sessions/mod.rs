@@ -16,6 +16,7 @@ pub mod here;
 pub mod list;
 pub mod question;
 pub mod rules;
+pub mod watch;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,6 +175,10 @@ pub struct SessionInfo {
     /// How far along it is (0-100), while `state` is "working".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_progress: Option<u8>,
+    /// Its pull request is watched: its agent is told when its checks fail,
+    /// a review comes in, it conflicts or it ends (see watch.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watching_pr: Option<watch::WatchStatus>,
 }
 
 impl SessionInfo {
@@ -869,6 +874,7 @@ impl Engine {
             state_kind: None,
             state_msg: None,
             state_progress: None,
+            watching_pr: None,
             name,
         };
         self.add_direct(DirectSession { info: info.clone(), run, windows });
@@ -1108,6 +1114,7 @@ pub(crate) fn parse_discovery(spec: &MachineSpec, reply: &Value) -> MachineSessi
             state_kind: if needs_you { clean("state_kind") } else { None },
             state_msg: if needs_you { clean("state_msg") } else { None },
             state_progress,
+            watching_pr: None,
             name,
         });
     }

@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ScrollHandle, SharedString, Subscription, Window, div, prelude::*,
-    px,
 };
 
+use crate::ui::zoom::px;
 use super::dialogs::DialogEvent;
 use super::format;
 use super::github::Load;

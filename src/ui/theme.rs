@@ -142,6 +142,8 @@ pub struct Appearance {
     /// The sidebar's Agents section: every agent session, the ones that need
     /// you first (agent_list.rs). On unless turned off in Settings.
     pub sidebar_agents: bool,
+    /// The interface's size, in percent (zoom.rs).
+    pub zoom: u32,
     /// The terminal's font family (SF Mono unless picked in Settings).
     pub terminal_font: String,
     /// Terminal text size in points, and line height as a multiple of it.
@@ -214,6 +216,7 @@ impl Default for Appearance {
             sidebar_width: super::root::SIDEBAR_DEFAULT,
             sidebar_hidden: false,
             sidebar_agents: true,
+            zoom: super::zoom::DEFAULT,
             terminal_font: super::terminal::DEFAULT_FONT.into(),
             terminal_font_size: TERMINAL_FONT_SIZE,
             terminal_line_height: TERMINAL_LINE_HEIGHT,
@@ -294,6 +297,7 @@ pub fn apply(window: &Window, cx: &mut App) {
         *f = fonts;
     }
     super::terminal::set_font(&cx.global::<Appearance>().terminal_font);
+    super::zoom::set(cx.global::<Appearance>().zoom);
     let style = super::kit::IconStyle::from_id(&cx.global::<Appearance>().icon_style);
     super::kit::set_look(super::kit::Look::new(style, &theme));
     #[cfg(windows)]
@@ -337,6 +341,20 @@ pub fn update_terminal(cx: &mut App, f: impl FnOnce(&mut Appearance)) {
     appearance.save();
     cx.set_global(appearance);
     cx.refresh_windows();
+}
+
+/// Makes the interface this size (in percent), saves it, and redraws.
+pub fn set_zoom(cx: &mut App, percent: u32) {
+    let percent = super::zoom::allowed(percent);
+    super::zoom::set(percent);
+    remember(cx, |a| a.zoom = percent);
+    cx.refresh_windows();
+}
+
+/// Makes the interface a step bigger, or smaller.
+pub fn step_zoom(cx: &mut App, bigger: bool) {
+    let now = super::zoom::allowed(cx.global::<Appearance>().zoom);
+    set_zoom(cx, if bigger { now + super::zoom::STEP } else { now - super::zoom::STEP });
 }
 
 /// Changes and saves a view preference; nothing needs re-theming.

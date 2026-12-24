@@ -10,7 +10,7 @@ use super::root::{
     GoToMachine6, GoToMachine7, GoToMachine8, GoToMachine9, GoToSession1, GoToSession2, GoToSession3, GoToSession4, GoToSession5, GoToSession6, GoToSession7,
     GoToSession8, GoToSession9, NewSession, NextAgent, NextDesktop, NextPane, NextSession, OpenSettings, PreviousAgent, PreviousDesktop, PreviousPane, PreviousSession, RenameShown, ShowGithub,
     ShowJobs, ShowRun, ShowSchedules, ShowUsage, ShowOverview, ShowWorkspaces, ShowBoxes, SplitDown, SplitRight, SyncGitHub, QuickOpen, ToggleActivity, ToggleSidebar,
-    ZoomPane,
+    ZoomIn, ZoomOut, ZoomPane, ZoomReset,
 };
 use super::theme::Appearance;
 
@@ -70,6 +70,10 @@ pub const ALL: &[Shortcut] = &[
     shortcut!("end-session", "End the session on screen", "", EndSession),
     shortcut!("filter", "Search machines and sessions", "secondary-f", FocusFilter),
     shortcut!("sidebar", "Hide or show the sidebar", "secondary-b", ToggleSidebar),
+    // In a terminal, these change its text size instead (terminal/mod.rs).
+    shortcut!("zoom-in", "Make the interface bigger", "secondary-=", ZoomIn),
+    shortcut!("zoom-out", "Make the interface smaller", "secondary--", ZoomOut),
+    shortcut!("zoom-reset", "Interface at its usual size", "secondary-0", ZoomReset),
     shortcut!("back", "Back", "secondary-[", GoBack),
     shortcut!("forward", "Forward", "secondary-]", GoForward),
 ];
@@ -298,7 +302,12 @@ fn normalize(keys: &str) -> Option<String> {
 
 /// Every shortcut, bound as the user has them. Keys that don't parse are skipped.
 pub fn bindings(cx: &App) -> Vec<KeyBinding> {
-    let mut out: Vec<KeyBinding> = ALL.iter().filter_map(|s| normalize(&keys(cx, s.id)).map(|k| (s.bind)(&k))).collect();
+    // ⌘+ as it's written on the key, too. First, so a shortcut of the user's on it wins.
+    let mut out: Vec<KeyBinding> = Vec::new();
+    if !changed(cx, "zoom-in") {
+        out.push(KeyBinding::new("secondary-+", ZoomIn, None));
+    }
+    out.extend(ALL.iter().filter_map(|s| normalize(&keys(cx, s.id)).map(|k| (s.bind)(&k))));
     let machines: [fn(&str) -> KeyBinding; 9] = [
         |k| KeyBinding::new(k, GoToMachine1, None),
         |k| KeyBinding::new(k, GoToMachine2, None),

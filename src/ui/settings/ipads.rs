@@ -4,8 +4,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui::{AnyElement, ClipboardItem, Context, RenderImage, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClipboardItem, Context, RenderImage, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::SettingsPage;
 use crate::fleet::ipads::Ipad;
 use crate::share::pair::{self, View};

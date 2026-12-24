@@ -3,8 +3,9 @@
 //! a sidebar item under the machine for each port open here, and bringing
 //! them back after a restart (Appearance::forwards).
 
-use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::github::Load;
 use super::kit::{self, Button, ButtonStyle, icon, spinner};
 use super::root::Root;

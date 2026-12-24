@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Menu,
-    MenuItem, MouseButton, ScrollHandle, SharedString, Subscription, SystemMenuType, Task, Window, actions, div, prelude::*, px,
+    MenuItem, MouseButton, ScrollHandle, SharedString, Subscription, SystemMenuType, Task, Window, actions, div, prelude::*,
 };
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{AddDisplayDialog, MonitorPasswordDialog, PowerDialog, AddMachineDialog, ConfirmDialog, DialogEvent, InstallDialog, NewSessionDialog, NewWorkspaceDialog, RenameDialog, RenameTarget};
 use super::terminal::TerminalView;
 use super::format;
@@ -53,6 +54,9 @@ actions!(
         GoForward,
         ToggleActivity,
         ToggleSidebar,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         AddMachine,
         JoinShare,
         NewSession,
@@ -216,6 +220,10 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Forward", GoForward),
                 MenuItem::separator(),
                 MenuItem::action("Show or Hide Sidebar", ToggleSidebar),
+                MenuItem::separator(),
+                MenuItem::action("Bigger Interface", ZoomIn),
+                MenuItem::action("Smaller Interface", ZoomOut),
+                MenuItem::action("Usual Size", ZoomReset),
             ],
         },
         Menu { name: "Window".into(), items: window_items },
@@ -247,6 +255,9 @@ pub fn bind_app_actions(cx: &mut App) {
         }
     }
     cx.on_action(|_: &Minimize, cx| on_window(cx, |w| w.minimize_window()));
+    cx.on_action(|_: &ZoomIn, cx| super::theme::step_zoom(cx, true));
+    cx.on_action(|_: &ZoomOut, cx| super::theme::step_zoom(cx, false));
+    cx.on_action(|_: &ZoomReset, cx| super::theme::set_zoom(cx, super::zoom::DEFAULT));
     cx.on_action(|_: &Zoom, cx| on_window(cx, |w| w.zoom_window()));
     const REPO: &str = "https://github.com/LumaryLabsLLC/muxin";
     cx.on_action(|_: &OpenDocs, cx| cx.open_url("https://muxin.dev/docs"));
@@ -1426,6 +1437,7 @@ impl Root {
                     self.open_port(machine, port, None, false, cx);
                 }
             }
+            "zoom" => super::theme::set_zoom(cx, arg.parse().unwrap_or(super::zoom::DEFAULT)),
             "theme" => {
                 let id = arg.to_string();
                 if let Some(p) = super::themes::find(&id) {
@@ -2715,7 +2727,7 @@ impl Root {
                 d.child(
                     div()
                         .id("sidebar-drag")
-                        .h(px(40.))
+                        .h(gpui::px(40.))
                         .flex_none()
                         .on_mouse_down(gpui::MouseButton::Left, |e: &gpui::MouseDownEvent, window, _| super::title_bar_press(e, window)),
                 )
@@ -3351,7 +3363,7 @@ impl Root {
             cx.notify();
             return;
         }
-        let width = f32::from(e.event.position.x).round().clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let width = points(e.event.position.x).round().clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.sidebar_resizing = true;
         if width != self.sidebar_width {
             self.sidebar_width = width;
@@ -3586,8 +3598,8 @@ impl Root {
                 // sidebar button, Back and Forward, the gaps, + and Add machine,
                 // and the window's own buttons where Muxin draws them.
                 let buttons = if super::frame::window_buttons(window, cx).is_some() { 140. } else { 0. };
-                let taken = if traffic_lights { 86. } else { 16. } + 16. + 28. + 58. + 40. + 32. + 130. + buttons;
-                let room = f32::from(window.viewport_size().width) - taken;
+                let taken = if traffic_lights { crate::ui::zoom::fixed(86.) } else { 16. } + 16. + 28. + 58. + 40. + 32. + 130. + buttons;
+                let room = points(window.viewport_size().width) - taken;
                 let id = id.clone();
                 Some(self.desktop_tabs(&id, room, &theme, cx))
             }
@@ -3610,7 +3622,7 @@ impl Root {
             .items_center()
             .gap(px(10.))
             .h(px(52.))
-            .pl(px(if traffic_lights { 86. } else { 16. }))
+            .pl(px(if traffic_lights { crate::ui::zoom::fixed(86.) } else { 16. }))
             .pr(px(16.))
             .border_b_1()
             .border_color(theme.border_variant)
@@ -4313,6 +4325,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::zoom::apply(window);
         if let Some(link) = self.pending_join.take() {
             let _ = self.show_join(Some(link), window, cx);
         }
@@ -4324,7 +4337,7 @@ impl Render for Root {
         if self.split_resizing && !cx.has_active_drag() {
             self.finish_split_resize(cx);
         }
-        self.content_width = f32::from(window.viewport_size().width) - if self.sidebar_hidden { 0. } else { self.sidebar_width } - 56.;
+        self.content_width = points(window.viewport_size().width) - if self.sidebar_hidden { 0. } else { self.sidebar_width } - 56.;
         self.pace_terminals(cx);
         // Switching away with ⌘ held (⌘Tab): its release never arrives here.
         let was_active = std::mem::replace(&mut self.window_active, window.is_window_active());
@@ -4344,7 +4357,7 @@ impl Render for Root {
                 _ => window.focus(&self.focus),
             }
         }
-        let window_height = f32::from(window.viewport_size().height);
+        let window_height = points(window.viewport_size().height);
         // Dialogs sit lower on tall windows and scroll when they don't fit.
         let modal_top = if window_height > 800. { 96. } else { 40. };
         let modal_max_height = (window_height - modal_top - 24.).max(200.);

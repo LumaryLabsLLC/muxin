@@ -761,7 +761,7 @@ fn restart(state: &Arc<State>, req: &Value) -> Result<Value, String> {
     let name = str_of(req, "name");
     let s = state.find(name).ok_or_else(|| format!("no session called {name}"))?;
     // Its agent continues its conversation rather than starting the task again.
-    let (command, how) = next_run(&s.agent, &s.run, conversation_of(name, &s.agent).as_deref(), resume_on(), &s.keep);
+    let (command, _) = next_run(&s.agent, &s.run, conversation_of(name, &s.agent).as_deref(), resume_on(), &s.keep);
     {
         let mut i = s.inner.lock().unwrap();
         i.generation += 1;
@@ -778,23 +778,19 @@ fn restart(state: &Arc<State>, req: &Value) -> Result<Value, String> {
         i.restarted = None;
         i.meta_unsaved = true;
     }
-    new_run(name, how == "resumed");
+    new_run(name);
     launch(state, &s).map_err(|e| format!("couldn't restart it: {e}"))?;
     Ok(json!({ "session": session_json(&s) }))
 }
 
 /// A new run of a session's program: what the last one said it was doing is
-/// over. Its conversation id stays when it continues that conversation; one
-/// that starts a new conversation forgets it, so it isn't the one continued
-/// next time.
-fn new_run(name: &str, continues: bool) {
+/// over. Its conversation id stays until a new conversation has a message
+/// (states.rs).
+fn new_run(name: &str) {
     if let Some(mut r) = crate::states::read(name) {
         r["state"] = serde_json::Value::Null;
         if let Some(o) = r.as_object_mut() {
             o.remove("pid");
-            if !continues {
-                o.remove("conversation");
-            }
         }
         let _ = crate::states::replace(name, &r);
     }
@@ -1008,7 +1004,7 @@ fn restore(state: &Arc<State>, resume: bool, rerun: bool, conversation: impl Fn(
             }
         }
         if exited.is_none() {
-            new_run(&name, how == "resumed");
+            new_run(&name);
             let failed = if cwd.is_dir() { launch(state, &session).err().map(|e| format!("[It didn't start again: {e}]")) } else { Some(String::new()) };
             if let Some(why) = failed {
                 let mut i = session.inner.lock().unwrap();
@@ -1471,6 +1467,28 @@ mod tests {
         stop(&b, &json!({ "name": "codex-t1" })).unwrap();
         assert!(store.all().is_empty(), "stopping it forgets it");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_comes_back_fresh_keeps_its_conversation_for_the_next_time() {
+        let store = crate::saved::scratch("keeps");
+        let a = saving_state(&store);
+        let tmp = std::env::temp_dir().display().to_string();
+        start(&a, &json!({ "name": "codex-keeps", "agent": "codex", "cwd": tmp, "run": "exec sleep 30", "fresh": "exec sleep 30" })).unwrap();
+        crate::states::replace("codex-keeps", &json!({ "state": "working", "at": 100, "source": "hook", "agent": "codex", "conversation": "abc-123", "transcript": "/p/abc-123.jsonl", "pid": 7 })).unwrap();
+        dies(&a);
+        // Continuing is off: it comes back fresh.
+        let b = saving_state(&store);
+        restore(&b, false, true, conversation_of);
+        assert_eq!(session_json(&b.find("codex-keeps").unwrap())["restored"], "fresh");
+        let report = crate::states::read("codex-keeps").unwrap();
+        assert!(report["state"].is_null() && report.get("pid").is_none(), "{report}");
+        assert_eq!((conversation_of("codex-keeps", "codex").as_deref(), report["transcript"].as_str()), (Some("abc-123"), Some("/p/abc-123.jsonl")));
+        // Stopping it forgets it.
+        stop(&b, &json!({ "name": "codex-keeps" })).unwrap();
+        assert_eq!(conversation_of("codex-keeps", "codex"), None);
         let _ = std::fs::remove_dir_all(store.root());
     }
 

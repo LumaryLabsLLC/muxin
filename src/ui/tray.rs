@@ -259,6 +259,7 @@ fn agent_svg(name: &str) -> Option<&'static str> {
         "agent-qwen" => include_str!("../../assets/icons/agent-qwen.svg"),
         "agent-droid" => include_str!("../../assets/icons/agent-droid.svg"),
         "agent-kimi" => include_str!("../../assets/icons/agent-kimi.svg"),
+        "agent-freehand" => include_str!("../../assets/icons/agent-freehand.svg"),
         other => return glyph_svg(other),
     })
 }

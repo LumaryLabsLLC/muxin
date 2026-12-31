@@ -2,7 +2,7 @@
 
 ## Agent sessions
 
-The user runs agent CLIs (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Amp, Pi, Copilot CLI, Cursor Agent, Qwen Code, Droid, Kimi Code) and shells in sessions that keep running on their machines, held by Muxin's agent there. They watch them in the app. These are the user's sessions: start one, type into it, answer it or stop it only when they asked. Reading is always fine.
+The user runs agent CLIs (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Amp, Pi, Copilot CLI, Cursor Agent, Qwen Code, Droid, Kimi Code, Freehand) and shells in sessions that keep running on their machines, held by Muxin's agent there. They watch them in the app. These are the user's sessions: start one, type into it, answer it or stop it only when they asked. Reading is always fine.
 
 ### See them
 

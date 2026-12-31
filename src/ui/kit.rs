@@ -3,10 +3,11 @@
 
 use gpui::{
     AnyView, App, ClickEvent, Div, ElementId, FontWeight, Hsla, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Svg, Window, div, prelude::*, px,
+    ParentElement, RenderOnce, SharedString, Styled, Svg, Window, div, prelude::*,
     svg,
 };
 
+use crate::ui::zoom::px;
 use super::theme::{ActiveTheme, mono_font, Theme};
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {

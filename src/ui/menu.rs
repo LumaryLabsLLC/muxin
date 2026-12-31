@@ -1,7 +1,8 @@
 //! Right-click menus for machines, runners, sessions and repositories.
 
-use gpui::{AnyElement, ClipboardItem, Context, Corner, FontWeight, MouseButton, Pixels, Point, Window, anchored, deferred, div, prelude::*, px};
+use gpui::{AnyElement, ClipboardItem, Context, Corner, FontWeight, MouseButton, Pixels, Point, Window, anchored, deferred, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::kit::{self, icon};
 use super::root::{Root, Route};
 use super::theme::Theme;
@@ -994,8 +995,8 @@ impl Root {
         let viewport = window.viewport_size();
         // A submenu opens on the right, or on the left when there's no room there
         // (the menu itself is kept 8px inside the window).
-        let left = f32::from(position.x).min(f32::from(viewport.width) - 8. - width);
-        let room_right = f32::from(viewport.width) - 8. - (left + width);
+        let left = points(position.x).min(points(viewport.width) - 8. - width);
+        let room_right = points(viewport.width) - 8. - (left + width);
         let close = |this: &mut Root, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Root>| {
             this.context_menu = None;
             cx.notify();

@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Menu,
-    MenuItem, MouseButton, ScrollHandle, SharedString, Subscription, SystemMenuType, Task, Window, actions, div, prelude::*, px,
+    MenuItem, MouseButton, ScrollHandle, SharedString, Subscription, SystemMenuType, Task, Window, actions, div, prelude::*,
 };
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{AddDisplayDialog, MonitorPasswordDialog, PowerDialog, AddMachineDialog, ConfirmDialog, DialogEvent, InstallDialog, NewSessionDialog, NewWorkspaceDialog, RenameDialog, RenameTarget};
 use super::terminal::TerminalView;
 use super::format;
@@ -53,6 +54,9 @@ actions!(
         GoForward,
         ToggleActivity,
         ToggleSidebar,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         AddMachine,
         JoinShare,
         NewSession,
@@ -108,6 +112,8 @@ pub(super) const SIDEBAR_DEFAULT: f32 = 256.;
 pub(super) const SIDEBAR_SESSIONS: usize = 5;
 const SIDEBAR_MIN: f32 = 220.;
 const SIDEBAR_MAX: f32 = 420.;
+/// A window lower than this has no room for the sidebar's lists beside the rest of it.
+const SIDEBAR_SHORT: f32 = 760.;
 /// Utilization samples kept for the overview's pulse chart.
 const PULSE_SAMPLES: usize = 64;
 const PULSE_EVERY: Duration = Duration::from_secs(5);
@@ -216,6 +222,10 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Forward", GoForward),
                 MenuItem::separator(),
                 MenuItem::action("Show or Hide Sidebar", ToggleSidebar),
+                MenuItem::separator(),
+                MenuItem::action("Bigger Interface", ZoomIn),
+                MenuItem::action("Smaller Interface", ZoomOut),
+                MenuItem::action("Usual Size", ZoomReset),
             ],
         },
         Menu { name: "Window".into(), items: window_items },
@@ -247,6 +257,9 @@ pub fn bind_app_actions(cx: &mut App) {
         }
     }
     cx.on_action(|_: &Minimize, cx| on_window(cx, |w| w.minimize_window()));
+    cx.on_action(|_: &ZoomIn, cx| super::theme::step_zoom(cx, true));
+    cx.on_action(|_: &ZoomOut, cx| super::theme::step_zoom(cx, false));
+    cx.on_action(|_: &ZoomReset, cx| super::theme::set_zoom(cx, super::zoom::DEFAULT));
     cx.on_action(|_: &Zoom, cx| on_window(cx, |w| w.zoom_window()));
     const REPO: &str = "https://github.com/LumaryLabsLLC/muxin";
     cx.on_action(|_: &OpenDocs, cx| cx.open_url("https://muxin.dev/docs"));
@@ -1426,6 +1439,7 @@ impl Root {
                     self.open_port(machine, port, None, false, cx);
                 }
             }
+            "zoom" => super::theme::set_zoom(cx, arg.parse().unwrap_or(super::zoom::DEFAULT)),
             "theme" => {
                 let id = arg.to_string();
                 if let Some(p) = super::themes::find(&id) {
@@ -2701,6 +2715,32 @@ impl Root {
             );
         }
 
+        let nav = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(10.))
+            .pt(px(6.))
+            .child(self.nav_item("nav-overview", "gauge", kit::tiles::OVERVIEW, "Overview", None, Route::Overview, "overview", cx))
+            .child(self.nav_item("nav-jobs", "workflow", kit::tiles::JOBS, "Jobs", Some(s.counts.queued + s.counts.running), Route::Jobs, "jobs", cx))
+            .child(self.nav_item("nav-boxes", "box", super::boxes::TILE, "Boxes", Some(s.boxes.iter().filter(|b| b.state != "paused").count()), Route::Boxes, "boxes", cx))
+            .child(self.nav_item("nav-github", "agent-github", super::github::TILE, "GitHub", self.gh.waiting(), Route::Github, "github", cx))
+            .child(self.nav_item("nav-usage", "gauge", kit::tiles::USAGE, "Usage", None, Route::Usage, "usage", cx))
+            .child(self.nav_item("nav-run", "zap", kit::tiles::RUN, "Run", None, Route::Run, "run", cx))
+            .child(self.nav_item("nav-schedules", "clock", super::schedules::TILE, "Schedules", None, Route::Schedules, "schedules", cx))
+            .child(self.activity_nav(&theme, running_ops, cx));
+        let search = div().px(px(12.)).pt(px(12.)).pb(px(4.)).child(
+            div()
+                .relative()
+                .child(self.filter.clone())
+                .child(div().absolute().right(px(7.)).top(px(6.)).child(kit::kbd(&theme, "/"))),
+        );
+        // Too short for the lists to have room of their own (a small window, a
+        // big interface): then all between the top and the footer scrolls as one.
+        let short = points(window.viewport_size().height) < SIDEBAR_SHORT;
+        // Every agent session, the ones that need you first (agent_list.rs).
+        let agents = self.agents_section(!short, window, cx);
+
         div()
             .flex()
             .flex_col()
@@ -2715,64 +2755,58 @@ impl Root {
                 d.child(
                     div()
                         .id("sidebar-drag")
-                        .h(px(40.))
+                        .h(gpui::px(40.))
                         .flex_none()
                         .on_mouse_down(gpui::MouseButton::Left, |e: &gpui::MouseDownEvent, window, _| super::title_bar_press(e, window)),
                 )
             })
             .child(self.brand(&theme, &s, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .child(self.nav_item("nav-overview", "gauge", kit::tiles::OVERVIEW, "Overview", None, Route::Overview, "overview", cx))
-                    .child(self.nav_item("nav-jobs", "workflow", kit::tiles::JOBS, "Jobs", Some(s.counts.queued + s.counts.running), Route::Jobs, "jobs", cx))
-                    .child(self.nav_item("nav-boxes", "box", super::boxes::TILE, "Boxes", Some(s.boxes.iter().filter(|b| b.state != "paused").count()), Route::Boxes, "boxes", cx))
-                    .child(self.nav_item("nav-github", "agent-github", super::github::TILE, "GitHub", self.gh.waiting(), Route::Github, "github", cx))
-                    .child(self.nav_item("nav-usage", "gauge", kit::tiles::USAGE, "Usage", None, Route::Usage, "usage", cx))
-                    .child(self.nav_item("nav-run", "zap", kit::tiles::RUN, "Run", None, Route::Run, "run", cx))
-                    .child(self.nav_item("nav-schedules", "clock", super::schedules::TILE, "Schedules", None, Route::Schedules, "schedules", cx))
-                    .child(self.activity_nav(&theme, running_ops, cx)),
-            )
-            .child(
-                div().px(px(12.)).pt(px(12.)).pb(px(4.)).child(
-                    div()
-                        .relative()
-                        .child(self.filter.clone())
-                        .child(div().absolute().right(px(7.)).top(px(6.)).child(kit::kbd(&theme, "/"))),
-                ),
-            )
-            // As tall as it needs, scrolling when the Agents section below needs the room.
-            // With more of it below, its end fades: a line running down there (to a
-            // machine on the one above) then reads as going on, not as a stray.
-            .child({
-                let list = &self.machine_list_scroll;
-                let more_below = f32::from(list.max_offset().height) + f32::from(list.offset().y) > 2.;
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink()
-                    .min_h(px(0.))
-                    .child(div().id("machine-list").track_scroll(list).flex_shrink().min_h(px(0.)).overflow_y_scroll().pb(px(12.)).children(rows))
-                    .when(more_below, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(36.))
-                                .bg(gpui::linear_gradient(180., gpui::linear_color_stop(theme.sidebar.opacity(0.), 0.), gpui::linear_color_stop(theme.sidebar, 1.))),
-                        )
+            .map(|d| {
+                if short {
+                    return d.child(
+                        div()
+                            .id("sidebar-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .child(nav.flex_none())
+                            .child(search.flex_none())
+                            .child(div().flex_none().pb(px(12.)).children(rows))
+                            .children(agents),
+                    );
+                }
+                d.child(nav)
+                    .child(search)
+                    // As tall as it needs, scrolling when the Agents section below needs the room.
+                    // With more of it below, its end fades: a line running down there (to a
+                    // machine on the one above) then reads as going on, not as a stray.
+                    .child({
+                        let list = &self.machine_list_scroll;
+                        let more_below = f32::from(list.max_offset().height) + f32::from(list.offset().y) > 2.;
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink()
+                            .min_h(px(0.))
+                            .child(div().id("machine-list").track_scroll(list).flex_shrink().min_h(px(0.)).overflow_y_scroll().pb(px(12.)).children(rows))
+                            .when(more_below, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .h(px(36.))
+                                        .bg(gpui::linear_gradient(180., gpui::linear_color_stop(theme.sidebar.opacity(0.), 0.), gpui::linear_color_stop(theme.sidebar, 1.))),
+                                )
+                            })
                     })
+                    .children(agents)
+                    .child(div().flex_1())
             })
-            // Every agent session, the ones that need you first (agent_list.rs).
-            .children(self.agents_section(window, cx))
-            .child(div().flex_1())
             // The "what's happening now" card is hidden for now (connection_card).
             .child(self.sidebar_footer(&theme, cx))
     }
@@ -3351,7 +3385,7 @@ impl Root {
             cx.notify();
             return;
         }
-        let width = f32::from(e.event.position.x).round().clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let width = points(e.event.position.x).round().clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.sidebar_resizing = true;
         if width != self.sidebar_width {
             self.sidebar_width = width;
@@ -3586,8 +3620,8 @@ impl Root {
                 // sidebar button, Back and Forward, the gaps, + and Add machine,
                 // and the window's own buttons where Muxin draws them.
                 let buttons = if super::frame::window_buttons(window, cx).is_some() { 140. } else { 0. };
-                let taken = if traffic_lights { 86. } else { 16. } + 16. + 28. + 58. + 40. + 32. + 130. + buttons;
-                let room = f32::from(window.viewport_size().width) - taken;
+                let taken = if traffic_lights { crate::ui::zoom::fixed(86.) } else { 16. } + 16. + 28. + 58. + 40. + 32. + 130. + buttons;
+                let room = points(window.viewport_size().width) - taken;
                 let id = id.clone();
                 Some(self.desktop_tabs(&id, room, &theme, cx))
             }
@@ -3610,7 +3644,7 @@ impl Root {
             .items_center()
             .gap(px(10.))
             .h(px(52.))
-            .pl(px(if traffic_lights { 86. } else { 16. }))
+            .pl(px(if traffic_lights { crate::ui::zoom::fixed(86.) } else { 16. }))
             .pr(px(16.))
             .border_b_1()
             .border_color(theme.border_variant)
@@ -4313,6 +4347,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::zoom::apply(window);
         if let Some(link) = self.pending_join.take() {
             let _ = self.show_join(Some(link), window, cx);
         }
@@ -4324,7 +4359,7 @@ impl Render for Root {
         if self.split_resizing && !cx.has_active_drag() {
             self.finish_split_resize(cx);
         }
-        self.content_width = f32::from(window.viewport_size().width) - if self.sidebar_hidden { 0. } else { self.sidebar_width } - 56.;
+        self.content_width = points(window.viewport_size().width) - if self.sidebar_hidden { 0. } else { self.sidebar_width } - 56.;
         self.pace_terminals(cx);
         // Switching away with ⌘ held (⌘Tab): its release never arrives here.
         let was_active = std::mem::replace(&mut self.window_active, window.is_window_active());
@@ -4344,7 +4379,7 @@ impl Render for Root {
                 _ => window.focus(&self.focus),
             }
         }
-        let window_height = f32::from(window.viewport_size().height);
+        let window_height = points(window.viewport_size().height);
         // Dialogs sit lower on tall windows and scroll when they don't fit.
         let modal_top = if window_height > 800. { 96. } else { 40. };
         let modal_max_height = (window_height - modal_top - 24.).max(200.);
@@ -4376,7 +4411,7 @@ impl Render for Root {
         });
         let notice = self.render_notice(&theme);
         let menu = self.render_menu(&theme, window, cx);
-        let palette = self.render_palette(&theme, cx);
+        let palette = self.render_palette(&theme, window_height, cx);
         // The spinners turn over the window (spin.rs), unless something lies
         // over the page that they'd show through. (The menu is drawn after.)
         super::spin::drawing_again(modal.is_some() || palette.is_some() || notice.is_some() || !knocks.is_empty() || self.peek.is_some());

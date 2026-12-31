@@ -1,8 +1,9 @@
 //! Machines on other machines: on a VM's page, where it runs (and starting
 //! or stopping it); on its host's page, what runs there.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, section_title};
 use super::root::{Route, Root};

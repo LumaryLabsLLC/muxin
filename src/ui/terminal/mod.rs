@@ -71,13 +71,19 @@ pub fn key_bindings(a: &Appearance) -> Vec<KeyBinding> {
         keys.push("ctrl-q".into());
     }
     let mut out: Vec<KeyBinding> = keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))).collect();
-    out.extend([
+    // After those: the interface's size is on the same keys, and is one of them.
+    out.extend(text_size_keys());
+    out
+}
+
+/// The text's size, in a terminal (the interface's elsewhere: see `shortcuts::zoom_bindings`).
+fn text_size_keys() -> [KeyBinding; 4] {
+    [
         KeyBinding::new("secondary-=", IncreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary-+", IncreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary--", DecreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary-0", ResetFontSize, Some(CONTEXT)),
-    ]);
-    out
+    ]
 }
 
 /// The terminal font in use.

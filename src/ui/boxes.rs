@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::dialogs::ConfirmDialog;
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, section_title};

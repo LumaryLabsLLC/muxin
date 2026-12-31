@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AnyElement, Context, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px};
+use gpui::{App, AnyElement, Context, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::github::Load;
 use super::kit::{self, Button, ButtonStyle, card, icon, section_title};
 use super::root::{Root, Route};
@@ -65,9 +66,9 @@ fn scroll_here(page: ScrollHandle) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
             let (view, offset) = (page.bounds(), page.offset());
-            let below = f32::from(bounds.top() - view.top()) - PAGE_TOP;
-            let to = (f32::from(offset.y) - below).clamp(-f32::from(page.max_offset().height), 0.);
-            if (to - f32::from(offset.y)).abs() > 0.5 {
+            let below = points(bounds.top() - view.top()) - PAGE_TOP;
+            let to = (points(offset.y) - below).clamp(-points(page.max_offset().height), 0.);
+            if (to - points(offset.y)).abs() > 0.5 {
                 page.set_offset(point(offset.x, px(to)));
                 window.request_animation_frame();
             }

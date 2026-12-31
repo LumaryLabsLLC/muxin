@@ -26,8 +26,8 @@ actions!(
 
 const CONTEXT: &str = "TextInput";
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let mut keys = vec![
         KeyBinding::new("backspace", Backspace, Some(CONTEXT)),
         KeyBinding::new("delete", Delete, Some(CONTEXT)),
         KeyBinding::new("left", Left, Some(CONTEXT)),
@@ -46,11 +46,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Escape, Some(CONTEXT)),
         KeyBinding::new("shift-home", SelectHome, Some(CONTEXT)),
         KeyBinding::new("shift-end", SelectEnd, Some(CONTEXT)),
-    ]);
+    ];
     // By the word and to either end, the way each system's text fields do it.
     // (Not Up and Down: lists typed into, like the palette's, use them.)
     if cfg!(target_os = "macos") {
-        cx.bind_keys([
+        keys.extend([
             KeyBinding::new("alt-left", WordLeft, Some(CONTEXT)),
             KeyBinding::new("alt-right", WordRight, Some(CONTEXT)),
             KeyBinding::new("alt-shift-left", SelectWordLeft, Some(CONTEXT)),
@@ -66,7 +66,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-k", DeleteToEnd, Some(CONTEXT)),
         ]);
     } else {
-        cx.bind_keys([
+        keys.extend([
             // Ctrl-Left and Ctrl-Right go by the word here, not to the ends.
             KeyBinding::new("ctrl-left", WordLeft, Some(CONTEXT)),
             KeyBinding::new("ctrl-right", WordRight, Some(CONTEXT)),
@@ -76,6 +76,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-delete", DeleteWordRight, Some(CONTEXT)),
         ]);
     }
+    keys
 }
 
 /// Where the word before `offset` starts: back over spaces and punctuation,

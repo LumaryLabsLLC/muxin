@@ -26,12 +26,12 @@ const SHOWN: usize = 8;
 /// Checkouts listed before the home folder's folders, with nothing typed.
 const CHECKOUTS: usize = 4;
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+pub fn key_bindings() -> [KeyBinding; 3] {
+    [
         KeyBinding::new("up", PickUp, Some(CONTEXT)),
         KeyBinding::new("down", PickDown, Some(CONTEXT)),
         KeyBinding::new("tab", PickComplete, Some(CONTEXT)),
-    ]);
+    ]
 }
 
 /// Where the box's code comes from.

@@ -29,13 +29,13 @@ const INDENT: f32 = 28.;
 /// What's left for an item's words: the width less insets, glyph, gaps and the right-hand label.
 const TEXT_WIDTH: f32 = WIDTH - 2. * EDGE - 22. - 2. * 12. - 120.;
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+pub fn key_bindings() -> [KeyBinding; 4] {
+    [
         KeyBinding::new("up", PaletteUp, Some(CONTEXT)),
         KeyBinding::new("down", PaletteDown, Some(CONTEXT)),
         KeyBinding::new("ctrl-p", PaletteUp, Some(CONTEXT)),
         KeyBinding::new("ctrl-n", PaletteDown, Some(CONTEXT)),
-    ]);
+    ]
 }
 
 pub struct Palette {

@@ -753,6 +753,7 @@ Source layout:
 
 - `agent/`: the agent that runs on each machine (sessions, the live link, direct connections, desktops, files, clipboard).
 - `src/share`: sharing sessions by link (the host's gateway, joining, WebRTC); `share-server/`: the server that introduces the two sides and serves the browser's join page.
+- `xim-ctext/`: reads what X11 input methods (ibus) type, in place of the crate GPUI uses for it.
 - `src/fleet`: the engine and snapshot model; `link.rs` and `direct.rs` (connections), `tailscale.rs` and `engine/roaming.rs` (moving between networks), `files.rs`, `clipboard.rs`, `discover.rs` (machines on this network).
 - `src/probe`: machine checks.
 - `src/recipe`: [recipes](#recipes). The components (`components/*.toml`), checking a machine for them (`mod.rs`), applying them (`apply.rs`, with the scripts every step runs through in `scripts/`) and the saved ones (`saved.rs`). The window's side is `src/ui/recipes.rs`, `src/ui/saved_recipes.rs` and, in the command palette, `src/ui/palette/recipes.rs`.

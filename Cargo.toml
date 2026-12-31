@@ -116,7 +116,15 @@ windows = { version = "0.61", features = ["UI_Notifications", "Data_Xml_Dom", "F
 raw-window-handle = { version = "0.6", optional = true }
 
 [workspace]
-members = [".", "agent", "share-server"]
+members = [".", "agent", "share-server", "xim-ctext"]
+
+# What X11 input methods (ibus) type: the published xim-ctext 0.3.0 can't read
+# most letters outside ASCII, and GPUI 0.2.2 then closes the app. Ours reads them
+# all and never fails. GPUI 0.3.0 has the same reader under the name
+# `zed-xim-ctext`, better but still wrong for Japanese and Traditional Chinese:
+# patch that one when moving to it.
+[patch.crates-io]
+xim-ctext = { path = "xim-ctext" }
 
 [features]
 default = ["gui", "recipes"]

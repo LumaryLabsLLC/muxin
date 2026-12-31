@@ -20,6 +20,8 @@ actions!(palette, [PaletteUp, PaletteDown]);
 
 const CONTEXT: &str = "Palette";
 const WIDTH: f32 = 640.;
+/// How far down the window it opens.
+const TOP: f32 = 72.;
 /// A row's inset from the panel, and its own padding: the search icon and the
 /// hints line up with the rows' icons.
 const ROW_INSET: f32 = 10.;
@@ -631,7 +633,7 @@ impl Root {
         window.focus(&self.run_input.read(cx).focus_handle(cx));
     }
 
-    pub(super) fn render_palette(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_palette(&self, theme: &Theme, window_height: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
         let items = self.palette_items(cx);
         let picking = p.themes.is_some();
@@ -697,6 +699,9 @@ impl Root {
             })
             .collect();
         let empty = rows.is_empty();
+        // No lower than the window's end: its search box, its line of keys and
+        // a margin fit too (the row picked with ↓ is always in view then).
+        let list_height = (window_height - TOP - 50. - 32. - 16.).clamp(100., 420.);
         // The search box's icon, the keys, and what an empty list says.
         let (glyph, hint, nothing) = if picking {
             ("palette", "↑↓ try   ↵ keep   esc put back", "No theme like that.")
@@ -738,7 +743,7 @@ impl Root {
             .child(
                 div()
                     .id("palette-items")
-                    .max_h(px(420.))
+                    .max_h(px(list_height))
                     .overflow_y_scroll()
                     .track_scroll(&p.scroll)
                     .py(px(8.))
@@ -767,7 +772,7 @@ impl Root {
                 .justify_center()
                 // At the top, as tall as what it lists.
                 .items_start()
-                .pt(px(72.))
+                .pt(px(TOP))
                 .occlude()
                 .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                 .child(panel)

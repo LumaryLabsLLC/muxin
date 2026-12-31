@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{Pixels, Window};
+use serde::{Deserialize, Deserializer};
 
 pub const DEFAULT: u32 = 100;
 pub const STEP: u32 = 10;
@@ -20,6 +21,15 @@ static PERCENT: AtomicU32 = AtomicU32::new(DEFAULT);
 /// A size Muxin can show: a whole step, within the range.
 pub fn allowed(percent: u32) -> u32 {
     (percent.clamp(MIN, MAX) + STEP / 2) / STEP * STEP
+}
+
+/// `zoom` in config.toml. One that isn't a size (a word, a negative number)
+/// is the usual size: an error here would lose the whole of `[ui]`, with the
+/// theme and the user's shortcuts.
+pub fn read<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    let percent = value.as_float().or_else(|| value.as_integer().map(|n| n as f64));
+    Ok(percent.filter(|p| *p > 0.).map_or(DEFAULT, |p| allowed(p.round() as u32)))
 }
 
 pub fn set(percent: u32) {
@@ -63,6 +73,44 @@ mod tests {
     #[test]
     fn sizes_are_whole_steps_within_the_range() {
         assert_eq!([0, 80, 84, 85, 100, 200, 5000].map(allowed), [80, 80, 80, 90, 100, 200, 200]);
+    }
+
+    #[test]
+    fn a_zoom_that_is_no_size_leaves_the_rest_of_the_settings() {
+        for (written, zoom) in [("150", 150), ("125.0", 130), ("5000", 200), ("0", 100), ("-20", 100), ("nan", 100), ("\"big\"", 100), ("true", 100)] {
+            let a: crate::ui::theme::Appearance = toml::from_str(&format!("light = \"gruvbox-light\"\nzoom = {written}")).unwrap();
+            assert_eq!((a.zoom, a.light.as_str()), (zoom, "gruvbox-light"), "zoom = {written}");
+        }
+        assert_eq!(toml::from_str::<crate::ui::theme::Appearance>("").unwrap().zoom, DEFAULT);
+    }
+
+    /// A file that imports GPUI's `px` has sizes that don't follow the
+    /// interface's, and nothing else says so.
+    #[test]
+    fn the_window_uses_this_px() {
+        fn check(dir: &std::path::Path, wrong: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                // The window's own frame, and terminals, which have a text size of their own.
+                if ["mod.rs", "frame.rs", "terminal"].contains(&name.as_str()) {
+                    continue;
+                }
+                if path.is_dir() {
+                    check(&path, wrong);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let text = text.split("#[cfg(test)]\nmod ").next().unwrap();
+                let imports = text.split("use gpui::").skip(1).filter_map(|rest| rest.split(';').next());
+                if imports.flat_map(|i| i.split([',', '{', '}'])).any(|item| item.trim() == "px") {
+                    wrong.push(name);
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui"), &mut wrong);
+        assert!(wrong.is_empty(), "use crate::ui::zoom::px, not GPUI's, in {wrong:?}");
     }
 
     #[test]

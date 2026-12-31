@@ -70,7 +70,8 @@ pub const ALL: &[Shortcut] = &[
     shortcut!("end-session", "End the session on screen", "", EndSession),
     shortcut!("filter", "Search machines and sessions", "secondary-f", FocusFilter),
     shortcut!("sidebar", "Hide or show the sidebar", "secondary-b", ToggleSidebar),
-    // In a terminal, these change its text size instead (terminal/mod.rs).
+    // In a terminal, these change its text size instead (terminal/mod.rs), and
+    // a desktop's go to its machine: see `zoom_bindings`.
     shortcut!("zoom-in", "Make the interface bigger", "secondary-=", ZoomIn),
     shortcut!("zoom-out", "Make the interface smaller", "secondary--", ZoomOut),
     shortcut!("zoom-reset", "Interface at its usual size", "secondary-0", ZoomReset),
@@ -300,14 +301,28 @@ fn normalize(keys: &str) -> Option<String> {
     parts.filter(|p| !p.is_empty()).map(|p| p.join(" "))
 }
 
-/// Every shortcut, bound as the user has them. Keys that don't parse are skipped.
-pub fn bindings(cx: &App) -> Vec<KeyBinding> {
-    // ⌘+ as it's written on the key, too. First, so a shortcut of the user's on it wins.
-    let mut out: Vec<KeyBinding> = Vec::new();
-    if !changed(cx, "zoom-in") {
+/// The interface's size, whose keys are other things' too.
+const ZOOM: [&str; 3] = ["zoom-in", "zoom-out", "zoom-reset"];
+
+/// The interface's size on the keys it has by default (the ones the user
+/// changed are with the rest, in `bindings`). They're bound before everything
+/// else: of two bindings that match, GPUI runs the later one, even when only
+/// that one is app-wide. So a terminal's own text size, a desktop's machine
+/// and a shortcut of the user's on the same keys all win over these.
+fn zoom_bindings(a: &Appearance) -> Vec<KeyBinding> {
+    let own = |id: &str| a.shortcuts.contains_key(id);
+    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| ZOOM.contains(&s.id) && !own(s.id)).map(|s| (s.bind)(s.default)).collect();
+    // ⌘+ as it's written on the key, too.
+    if !own("zoom-in") {
         out.push(KeyBinding::new("secondary-+", ZoomIn, None));
     }
-    out.extend(ALL.iter().filter_map(|s| normalize(&keys(cx, s.id)).map(|k| (s.bind)(&k))));
+    out
+}
+
+/// Every other shortcut, bound as the user has them. Keys that don't parse are skipped.
+pub fn bindings(cx: &App) -> Vec<KeyBinding> {
+    let first = |id: &str| ZOOM.contains(&id) && !changed(cx, id);
+    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| !first(s.id)).filter_map(|s| normalize(&keys(cx, s.id)).map(|k| (s.bind)(&k))).collect();
     let machines: [fn(&str) -> KeyBinding; 9] = [
         |k| KeyBinding::new(k, GoToMachine1, None),
         |k| KeyBinding::new(k, GoToMachine2, None),
@@ -364,16 +379,24 @@ pub fn terminal_ctrl_keys(cx: &App) -> Vec<String> {
     keys
 }
 
-/// Binds every key in the app again, after the user changed a shortcut, and
-/// refreshes the menu bar (which shows them).
-pub fn apply(cx: &mut App) {
-    cx.clear_key_bindings();
+/// Binds every key in the app. The order matters: of two bindings that match,
+/// the later one runs (see `zoom_bindings`).
+pub fn bind_all(cx: &mut App) {
+    let zoom = zoom_bindings(cx.global::<Appearance>());
+    cx.bind_keys(zoom);
     super::input::bind_keys(cx);
     super::box_dialog::bind_keys(cx);
     super::terminal::bind_keys(cx);
     super::desktop::bind_keys(cx);
     super::root::bind_keys(cx);
     super::desktop::bind_taken_keys(cx);
+}
+
+/// Binds every key in the app again, after the user changed a shortcut, and
+/// refreshes the menu bar (which shows them).
+pub fn apply(cx: &mut App) {
+    cx.clear_key_bindings();
+    bind_all(cx);
     cx.set_menus(super::root::menus());
 }
 
@@ -440,6 +463,42 @@ pub fn from_press(k: &Keystroke) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{KeyContext, Keymap};
+
+    /// What a key does with the focus in `contexts` (from the window in).
+    fn runs(bindings: Vec<KeyBinding>, key: &str, contexts: &[&str]) -> Option<&'static str> {
+        let contexts: Vec<KeyContext> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
+        let (found, _) = Keymap::new(bindings).bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+        found.first().map(|b| b.action().name())
+    }
+
+    #[test]
+    fn zoom_gives_way_to_terminals_desktops_and_the_users_own_keys() {
+        let mut a = Appearance::default();
+        let bound = |a: &Appearance| {
+            let mut all = zoom_bindings(a);
+            all.extend(super::super::terminal::text_size_keys());
+            all.extend(super::super::desktop::zoom_keys());
+            all
+        };
+        for (key, zoom, text) in [
+            ("secondary-=", "ZoomIn", "IncreaseFontSize"),
+            ("secondary-+", "ZoomIn", "IncreaseFontSize"),
+            ("secondary--", "ZoomOut", "DecreaseFontSize"),
+            ("secondary-0", "ZoomReset", "ResetFontSize"),
+        ] {
+            let named = |contexts: &[&str]| runs(bound(&a), key, contexts).map(|n| n.rsplit("::").next().unwrap());
+            assert_eq!(named(&["Root"]), Some(zoom), "{key} in the window");
+            assert_eq!(named(&["Root", "TextInput"]), Some(zoom), "{key} in a text field");
+            assert_eq!(named(&["Root", "Terminal"]), Some(text), "{key} in a terminal");
+            assert_eq!(named(&["Root", "Desktop"]), None, "{key} goes to a desktop's machine");
+        }
+        // A key of the user's own: only that one leaves the ones bound first.
+        a.shortcuts.insert("zoom-in".into(), "f9".into());
+        assert_eq!(runs(bound(&a), "secondary-=", &["Root"]), None);
+        assert_eq!(runs(bound(&a), "secondary-+", &["Root"]), None);
+        assert!(runs(bound(&a), "secondary--", &["Root"]).is_some());
+    }
 
     #[test]
     fn shortcuts_read_like_the_platform_writes_them() {

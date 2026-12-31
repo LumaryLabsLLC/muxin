@@ -143,6 +143,7 @@ pub struct Appearance {
     /// you first (agent_list.rs). On unless turned off in Settings.
     pub sidebar_agents: bool,
     /// The interface's size, in percent (zoom.rs).
+    #[serde(deserialize_with = "super::zoom::read")]
     pub zoom: u32,
     /// The terminal's font family (SF Mono unless picked in Settings).
     pub terminal_font: String,

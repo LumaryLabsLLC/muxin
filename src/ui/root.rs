@@ -112,6 +112,8 @@ pub(super) const SIDEBAR_DEFAULT: f32 = 256.;
 pub(super) const SIDEBAR_SESSIONS: usize = 5;
 const SIDEBAR_MIN: f32 = 220.;
 const SIDEBAR_MAX: f32 = 420.;
+/// A window lower than this has no room for the sidebar's lists beside the rest of it.
+const SIDEBAR_SHORT: f32 = 760.;
 /// Utilization samples kept for the overview's pulse chart.
 const PULSE_SAMPLES: usize = 64;
 const PULSE_EVERY: Duration = Duration::from_secs(5);
@@ -2713,6 +2715,32 @@ impl Root {
             );
         }
 
+        let nav = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(10.))
+            .pt(px(6.))
+            .child(self.nav_item("nav-overview", "gauge", kit::tiles::OVERVIEW, "Overview", None, Route::Overview, "overview", cx))
+            .child(self.nav_item("nav-jobs", "workflow", kit::tiles::JOBS, "Jobs", Some(s.counts.queued + s.counts.running), Route::Jobs, "jobs", cx))
+            .child(self.nav_item("nav-boxes", "box", super::boxes::TILE, "Boxes", Some(s.boxes.iter().filter(|b| b.state != "paused").count()), Route::Boxes, "boxes", cx))
+            .child(self.nav_item("nav-github", "agent-github", super::github::TILE, "GitHub", self.gh.waiting(), Route::Github, "github", cx))
+            .child(self.nav_item("nav-usage", "gauge", kit::tiles::USAGE, "Usage", None, Route::Usage, "usage", cx))
+            .child(self.nav_item("nav-run", "zap", kit::tiles::RUN, "Run", None, Route::Run, "run", cx))
+            .child(self.nav_item("nav-schedules", "clock", super::schedules::TILE, "Schedules", None, Route::Schedules, "schedules", cx))
+            .child(self.activity_nav(&theme, running_ops, cx));
+        let search = div().px(px(12.)).pt(px(12.)).pb(px(4.)).child(
+            div()
+                .relative()
+                .child(self.filter.clone())
+                .child(div().absolute().right(px(7.)).top(px(6.)).child(kit::kbd(&theme, "/"))),
+        );
+        // Too short for the lists to have room of their own (a small window, a
+        // big interface): then all between the top and the footer scrolls as one.
+        let short = points(window.viewport_size().height) < SIDEBAR_SHORT;
+        // Every agent session, the ones that need you first (agent_list.rs).
+        let agents = self.agents_section(!short, window, cx);
+
         div()
             .flex()
             .flex_col()
@@ -2733,58 +2761,52 @@ impl Root {
                 )
             })
             .child(self.brand(&theme, &s, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .child(self.nav_item("nav-overview", "gauge", kit::tiles::OVERVIEW, "Overview", None, Route::Overview, "overview", cx))
-                    .child(self.nav_item("nav-jobs", "workflow", kit::tiles::JOBS, "Jobs", Some(s.counts.queued + s.counts.running), Route::Jobs, "jobs", cx))
-                    .child(self.nav_item("nav-boxes", "box", super::boxes::TILE, "Boxes", Some(s.boxes.iter().filter(|b| b.state != "paused").count()), Route::Boxes, "boxes", cx))
-                    .child(self.nav_item("nav-github", "agent-github", super::github::TILE, "GitHub", self.gh.waiting(), Route::Github, "github", cx))
-                    .child(self.nav_item("nav-usage", "gauge", kit::tiles::USAGE, "Usage", None, Route::Usage, "usage", cx))
-                    .child(self.nav_item("nav-run", "zap", kit::tiles::RUN, "Run", None, Route::Run, "run", cx))
-                    .child(self.nav_item("nav-schedules", "clock", super::schedules::TILE, "Schedules", None, Route::Schedules, "schedules", cx))
-                    .child(self.activity_nav(&theme, running_ops, cx)),
-            )
-            .child(
-                div().px(px(12.)).pt(px(12.)).pb(px(4.)).child(
-                    div()
-                        .relative()
-                        .child(self.filter.clone())
-                        .child(div().absolute().right(px(7.)).top(px(6.)).child(kit::kbd(&theme, "/"))),
-                ),
-            )
-            // As tall as it needs, scrolling when the Agents section below needs the room.
-            // With more of it below, its end fades: a line running down there (to a
-            // machine on the one above) then reads as going on, not as a stray.
-            .child({
-                let list = &self.machine_list_scroll;
-                let more_below = f32::from(list.max_offset().height) + f32::from(list.offset().y) > 2.;
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink()
-                    .min_h(px(0.))
-                    .child(div().id("machine-list").track_scroll(list).flex_shrink().min_h(px(0.)).overflow_y_scroll().pb(px(12.)).children(rows))
-                    .when(more_below, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(36.))
-                                .bg(gpui::linear_gradient(180., gpui::linear_color_stop(theme.sidebar.opacity(0.), 0.), gpui::linear_color_stop(theme.sidebar, 1.))),
-                        )
+            .map(|d| {
+                if short {
+                    return d.child(
+                        div()
+                            .id("sidebar-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .child(nav.flex_none())
+                            .child(search.flex_none())
+                            .child(div().flex_none().pb(px(12.)).children(rows))
+                            .children(agents),
+                    );
+                }
+                d.child(nav)
+                    .child(search)
+                    // As tall as it needs, scrolling when the Agents section below needs the room.
+                    // With more of it below, its end fades: a line running down there (to a
+                    // machine on the one above) then reads as going on, not as a stray.
+                    .child({
+                        let list = &self.machine_list_scroll;
+                        let more_below = f32::from(list.max_offset().height) + f32::from(list.offset().y) > 2.;
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink()
+                            .min_h(px(0.))
+                            .child(div().id("machine-list").track_scroll(list).flex_shrink().min_h(px(0.)).overflow_y_scroll().pb(px(12.)).children(rows))
+                            .when(more_below, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .h(px(36.))
+                                        .bg(gpui::linear_gradient(180., gpui::linear_color_stop(theme.sidebar.opacity(0.), 0.), gpui::linear_color_stop(theme.sidebar, 1.))),
+                                )
+                            })
                     })
+                    .children(agents)
+                    .child(div().flex_1())
             })
-            // Every agent session, the ones that need you first (agent_list.rs).
-            .children(self.agents_section(window, cx))
-            .child(div().flex_1())
             // The "what's happening now" card is hidden for now (connection_card).
             .child(self.sidebar_footer(&theme, cx))
     }
@@ -4389,7 +4411,7 @@ impl Render for Root {
         });
         let notice = self.render_notice(&theme);
         let menu = self.render_menu(&theme, window, cx);
-        let palette = self.render_palette(&theme, cx);
+        let palette = self.render_palette(&theme, window_height, cx);
         // The spinners turn over the window (spin.rs), unless something lies
         // over the page that they'd show through. (The menu is drawn after.)
         super::spin::drawing_again(modal.is_some() || palette.is_some() || notice.is_some() || !knocks.is_empty() || self.peek.is_some());

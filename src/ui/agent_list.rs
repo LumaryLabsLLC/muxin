@@ -37,7 +37,7 @@ fn helper_pad(depth: usize) -> f32 {
 impl Root {
     /// The Agents section, or nothing when it's turned off or no machine has
     /// an agent session (or none matches the sidebar's search).
-    pub(super) fn agents_section(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn agents_section(&self, scrolls: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // (Not while the sidebar lists desktops only.)
         if !cx.global::<Appearance>().sidebar_agents || cx.global::<Appearance>().sidebar_desktops_only {
             return None;
@@ -66,7 +66,8 @@ impl Root {
             })
             .collect();
         // Its own scrolling, up to a share of the window: it stays in view
-        // however long the machines above it get.
+        // however long the machines above it get. (Not in a low window, whose
+        // whole sidebar scrolls: see `render_sidebar`.)
         let max_h = (points(window.viewport_size().height) * 0.4).max(ROW_H * 3.);
         Some(
             div()
@@ -74,7 +75,7 @@ impl Root {
                 .flex_col()
                 .flex_none()
                 .child(self.section_header("Agents", Some(rows.len()), None, cx))
-                .child(div().id("agent-list").max_h(px(max_h)).overflow_y_scroll().pb(px(10.)).children(items))
+                .child(div().id("agent-list").when(scrolls, |d| d.max_h(px(max_h)).overflow_y_scroll()).pb(px(10.)).children(items))
                 .into_any_element(),
         )
     }

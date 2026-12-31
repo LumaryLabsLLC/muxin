@@ -42,6 +42,13 @@ pub fn bind_keys(cx: &mut App) {
         keys.extend(super::shortcuts::ctrl_keys(cx));
     }
     cx.bind_keys(keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))));
+    cx.bind_keys(zoom_keys());
+}
+
+/// ⌘+, ⌘− and ⌘0 (Ctrl elsewhere) go to the machine, whose own apps have
+/// them: a browser there zooms, not Muxin.
+pub fn zoom_keys() -> [KeyBinding; 4] {
+    ["secondary-=", "secondary-+", "secondary--", "secondary-0"].map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT)))
 }
 
 /// While the keyboard's shortcuts go to the machine, so does every key Muxin

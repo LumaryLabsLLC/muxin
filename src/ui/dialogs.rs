@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription,
-    Window, div, prelude::*, px,
+    Window, div, prelude::*,
 };
 
+use crate::ui::zoom::{points, px};
 use super::github::Load;
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, checkbox, icon, label};
@@ -2422,7 +2423,7 @@ impl Render for NewSessionDialog {
         };
 
         // The buttons stay in view; what's between them and the title scrolls.
-        let body_max = (f32::from(window.viewport_size().height) - MODAL_CHROME).max(220.);
+        let body_max = (points(window.viewport_size().height) - MODAL_CHROME).max(220.);
         let fields = div()
             .flex()
             .flex_col()

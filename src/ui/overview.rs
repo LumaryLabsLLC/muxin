@@ -1,8 +1,9 @@
 //! The overview (your machines first: what's running on each, then the agent
 //! sessions across them) and the jobs page (with how busy the runners are).
 
-use gpui::{AnyElement, Context, Div, FontWeight, Hsla, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, Div, FontWeight, Hsla, ScrollHandle, SharedString, Stateful, Window, div, prelude::*, relative};
 
+use crate::ui::zoom::{points, px};
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, chip, icon, meter, section_title};
 use super::theme::{ActiveTheme, mono_font, Theme};
@@ -41,7 +42,7 @@ impl Root {
         let theme = cx.theme();
         let s = self.snapshot.clone();
         let sidebar = if self.sidebar_hidden { 0. } else { self.sidebar_width };
-        let content_width = f32::from(window.viewport_size().width) - sidebar - PAGE_PADDING * 2.;
+        let content_width = points(window.viewport_size().width) - sidebar - PAGE_PADDING * 2.;
 
         let mut body = page("overview-page", &self.page_scroll).child(self.overview_header(&theme, &s, cx));
         if let Some(err) = &s.inventory.error {

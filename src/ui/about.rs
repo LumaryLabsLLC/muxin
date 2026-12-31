@@ -1,7 +1,8 @@
 //! The About page: version, where to find us, licenses, and who built it.
 
-use gpui::{AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Window, div, prelude::*, px, svg};
+use gpui::{AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Window, div, prelude::*, svg};
 
+use crate::ui::zoom::px;
 use super::dialogs::DialogEvent;
 use super::kit::{Button, ButtonStyle, card};
 use super::root::{Modal, Root};

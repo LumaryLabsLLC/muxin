@@ -70,12 +70,17 @@ pub fn bind_keys(cx: &mut App) {
         keys.push("ctrl-q".into());
     }
     cx.bind_keys(keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))));
-    cx.bind_keys([
+    cx.bind_keys(text_size_keys());
+}
+
+/// The text's size, in a terminal (the interface's elsewhere: see `shortcuts::zoom_bindings`).
+pub fn text_size_keys() -> [KeyBinding; 4] {
+    [
         KeyBinding::new("secondary-=", IncreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary-+", IncreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary--", DecreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary-0", ResetFontSize, Some(CONTEXT)),
-    ]);
+    ]
 }
 
 /// The terminal font in use.

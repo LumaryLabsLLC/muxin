@@ -1857,6 +1857,8 @@ mod tests {
     /// An iPhone or iPad reaches a machine at the machine's own addresses
     /// only. Away from its network that takes Tailscale at both ends, and
     /// what's missing is what it says, not "can't find it".
+    /// Not on Windows, which hasn't the app's own ssh client (`fleet::ssh`).
+    #[cfg(unix)]
     #[test]
     fn a_phone_away_from_a_machines_network_says_whats_missing() {
         use crate::fleet::direct::Way;

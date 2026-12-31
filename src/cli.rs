@@ -584,7 +584,12 @@ pub fn sessions(r: &crate::api::SessionsOut) -> String {
                     _ => s.state.replace('_', " "),
                 };
                 let id = if depth == 0 { s.id.clone() } else { format!("{}└ {}", "  ".repeat(depth - 1), s.id) };
-                vec![id, s.agent_name.clone(), state, s.cwd.clone(), s.git.as_ref().map(|g| g.short()).unwrap_or_else(|| "—".into()), s.created_at.map(ago).unwrap_or_else(|| "—".into())]
+                let git = s.git.as_ref().map(|g| g.short()).unwrap_or_else(|| "—".into());
+                let git = match &s.watching_pr {
+                    Some(w) => format!("{git} · {}", w.status),
+                    None => git,
+                };
+                vec![id, s.agent_name.clone(), state, s.cwd.clone(), git, s.created_at.map(ago).unwrap_or_else(|| "—".into())]
             })
             .collect();
         out.push_str(&table(&["SESSION", "AGENT", "STATE", "FOLDER", "GIT", "STARTED"], &rows));
@@ -617,6 +622,10 @@ pub fn boxes(r: &crate::api::BoxesOut) -> String {
                     (other, _) => other.to_string(),
                 };
                 let git = b.git.as_ref().map(|g| g.short()).unwrap_or_else(|| b.branch.clone());
+                let git = match &b.watching_pr {
+                    Some(w) => format!("{git} · {}", w.status),
+                    None => git,
+                };
                 vec![b.id.clone(), b.name.clone(), b.agent_name.clone(), state, b.machine_id.clone(), b.repo.clone(), git, b.created_at.map(ago).unwrap_or_else(|| "—".into())]
             })
             .collect();

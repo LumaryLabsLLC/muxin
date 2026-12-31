@@ -53,7 +53,8 @@ Agent sessions: long-running terminals on the user's machines, each running an A
 Code, Codex, OpenCode, Gemini CLI, Copilot CLI, Cursor Agent, ...) or a plain shell, kept alive by Muxin's agent on \
 the machine so they survive disconnects. The user watches and types into them in the Muxin app. session_list shows them \
 (and which agents each machine has); session_start starts one, optionally with a first prompt; \
-session_read returns its screen as text; session_send types into it; session_stop ends it. \
+session_read returns its screen as text; session_send types into it; session_stop ends it; \
+session_watch_pr wakes one when its pull request needs it. \
 Sessions belong to the user: only start, type into or stop one when they asked you to. \
 Helpers: when you run in one of Muxin's sessions yourself, session_start (machine_id can be left out) \
 starts a helper for your own task, beside you: same machine and folder unless you say otherwise. It \
@@ -408,6 +409,7 @@ async fn dispatch(engine: &Arc<Engine>, session: &Session, name: &str, a: Value)
         "session_restart" => ok(api::session_restart(engine, args(a)?).await?),
         "session_rename" => ok(api::session_rename(engine, args(a)?).await?),
         "session_handoff" => ok(api::session_handoff(engine, args(a)?).await?),
+        "session_watch_pr" => ok(api::session_watch_pr(engine, args(a)?).await?),
         "github_inbox" => ok(api::github_inbox(engine).await?),
         "github_repos" => ok(json!({ "repos": api::github_repos(engine).await?, "favorites": engine.settings().favorite_repos })),
         "github_favorite" => ok(api::github_favorite(engine, args(a)?)?),
@@ -733,6 +735,7 @@ pub fn tools() -> Vec<Value> {
                 "cpus": { "type": "integer", "minimum": 1 },
                 "memory_gb": { "type": "integer", "minimum": 1 },
                 "idle_minutes": { "type": "integer", "minimum": 0, "description": "Pause after this many minutes without output from its agent. Default 15; 0 never pauses." },
+                "watch_pr": { "type": "boolean", "description": "Watch its pull request: its agent is woken when the checks fail, a review comes in, it conflicts or it ends (see session_watch_pr). Default false." },
                 "wait": { "type": "boolean", "description": "Wait until its agent has started. Default true (up to timeout_secs, default 900)." },
                 "timeout_secs": { "type": "integer", "minimum": 1 }
             }), &["repo", "prompt"]),
@@ -954,7 +957,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "session_list",
-            "description": format!("Agent sessions on the user's machines: terminals running {agent_names} or a shell, kept alive by Muxin's agent on the machine. Each has an id (<machine-id>/<name>), agent, title, folder, status (running/exited), state (working; needs_you: a question or an approval waits, see session_question; done: it finished its turn; idle), stateSource (hook or escape: the agent said so; screen: a known question is on its screen; output: a guess from its output), conversationId (the agent's own session id, when its hooks said), restored (it came back after its machine or the machine's agent restarted: resumed, its agent continues its conversation; fresh, its agent started again without it; shell, a new shell; exited, it had exited) with restoredAt, busy (state is working; kept for older clients), attention (an unread notice: waiting, bell or exited) and the command a human can paste to attach. Also lists, per machine, the agent CLIs installed. Reads the machines over ssh, so it's always current (and sets up Muxin's agent on a machine the first time)."),
+            "description": format!("Agent sessions on the user's machines: terminals running {agent_names} or a shell, kept alive by Muxin's agent on the machine. Each has an id (<machine-id>/<name>), agent, title, folder, status (running/exited), state (working; needs_you: a question or an approval waits, see session_question; done: it finished its turn; idle), stateSource (hook or escape: the agent said so; screen: a known question is on its screen; output: a guess from its output), conversationId (the agent's own session id, when its hooks said), restored (it came back after its machine or the machine's agent restarted: resumed, its agent continues its conversation; fresh, its agent started again without it; shell, a new shell; exited, it had exited) with restoredAt, busy (state is working; kept for older clients), attention (an unread notice: waiting, bell or exited) and the command a human can paste to attach. A session whose pull request is watched has watchingPr (number, status in words, why it stopped). Also lists, per machine, the agent CLIs installed. Reads the machines over ssh, so it's always current (and sets up Muxin's agent on a machine the first time)."),
             "inputSchema": schema(json!({ "machine_id": { "type": "string", "description": MACHINE_ID } }), &[]),
             "annotations": annotations("List agent sessions", true, false, true, true),
         }),
@@ -1054,6 +1057,16 @@ pub fn tools() -> Vec<Value> {
                 "machine_id": { "type": "string", "description": "Move the work to this machine and continue there: its commits that aren't on origin, uncommitted changes and new files go into a workspace there (a worktree of a checkout of the repository, else a clone). Default: the session's own machine. Not for boxes." }
             }), &["session", "agent"]),
             "annotations": annotations("Hand off a session", false, true, false, false),
+        }),
+        json!({
+            "name": "session_watch_pr",
+            "description": "Watch a session's pull request (a box's too), so its agent is woken when it needs it: while the Muxin window is open, every couple of minutes Muxin reads the pull request, and when a check fails, a review asks for changes or comments on the code, it can't be merged, or it's merged or closed, it types one line marked [Muxin] into the session (once it's idle or done and nobody just typed in it; a paused box starts again). The line names the failed checks, or who commented where, and how to read more (`gh pr checks`, `gh pr view --comments`): never what anyone wrote. Only comments from the repository's owner, members and collaborators wake the agent; others are only counted (`fromOthers`). At most one wake per pull request every 10 minutes; the watch stops when the pull request is merged or closed, the session ends, its branch isn't the pull request's, after 10 wakes in a row that were only comments, or after 8 reads in a row that failed (session_list's watchingPr says why). Without the window open, the watch waits. Off unless asked: only when the user asked for it, or for the session you run in yourself after you opened its pull request. Returns the watch's status.",
+            "inputSchema": schema(json!({
+                "session": { "type": "string", "description": "A session id, or a box id (box-7k2m9q). Default: the session you run in." },
+                "pr": { "type": "integer", "minimum": 1, "description": "The pull request's number in the session's repository. Default: the session's own pull request, or the first one it opens." },
+                "off": { "type": "boolean", "description": "Stop watching. Default false." }
+            }), &[]),
+            "annotations": annotations("Watch a session's pull request", false, false, true, true),
         }),
         json!({
             "name": "github_inbox",
@@ -1468,7 +1481,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_well_formed() {
         let tools = tools();
-        assert_eq!(tools.len(), if cfg!(feature = "recipes") { 105 } else { 103 });
+        assert_eq!(tools.len(), if cfg!(feature = "recipes") { 106 } else { 104 });
         let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         names.sort();
         names.dedup();
@@ -1585,6 +1598,46 @@ mod tests {
             assert_eq!(out["structuredContent"]["session_id"], "forge/shell-2b81");
         }
         let none = call_tool(&engine, &session, "session_read", json!({})).await;
+        assert_eq!(none["isError"], true, "{none}");
+    }
+
+    #[test]
+    fn the_watch_tool_and_the_box_option_say_what_they_do() {
+        let tools = tools();
+        let get = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("missing {n}")).clone();
+        let watch = get("session_watch_pr");
+        assert_eq!(watch["inputSchema"]["required"], json!([]));
+        let props = watch["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(props.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), ["off", "pr", "session"].into());
+        assert_eq!((props["session"]["type"].as_str(), props["pr"]["type"].as_str(), props["off"]["type"].as_str()), (Some("string"), Some("integer"), Some("boolean")));
+        assert_eq!(watch["annotations"]["readOnlyHint"], false);
+        let text = watch["description"].as_str().unwrap();
+        // What a person is told before it's turned on: who wakes it, what it's told, when it stops.
+        for word in ["owner, members and collaborators", "never what anyone wrote", "10 minutes", "merged or closed", "waits"] {
+            assert!(text.contains(word), "{word}");
+        }
+        assert_eq!(get("box_create")["inputSchema"]["properties"]["watch_pr"]["type"], "boolean");
+        assert!(get("session_list")["description"].as_str().unwrap().contains("watchingPr"));
+    }
+
+    #[tokio::test]
+    async fn the_watch_tool_is_called_like_the_other_session_tools() {
+        let engine = demo();
+        engine.run_check(None).await;
+        let session = Session::default();
+        for args in [json!({"session": "forge/claude-7f3a"}), json!({"session_id": "forge/claude-7f3a"})] {
+            let out = call_tool(&engine, &session, "session_watch_pr", args.clone()).await;
+            assert_eq!(out["isError"], false, "{args}: {out}");
+            assert_eq!(out["structuredContent"]["status"], "Watching PR #142", "{out}");
+        }
+        // The demo's session list already shows one watched.
+        let listed = call_tool(&engine, &session, "session_list", json!({})).await;
+        let sessions = listed["structuredContent"]["sessions"].as_array().unwrap().clone();
+        let watched: Vec<&Value> = sessions.iter().filter(|s| s.get("watchingPr").is_some()).collect();
+        assert_eq!(watched.len(), 1, "{listed}");
+        assert_eq!(watched[0]["watchingPr"]["status"], "Watching PR #142");
+        // Without a session named, and not running in one: it asks which.
+        let none = call_tool(&engine, &session, "session_watch_pr", json!({})).await;
         assert_eq!(none["isError"], true, "{none}");
     }
 

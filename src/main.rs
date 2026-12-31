@@ -1180,6 +1180,8 @@ enum SessionCommand {
     Rename(SessionRenameArgs),
     /// Hand a session's work (or a box's) to another agent, here or on another machine: `muxin session handoff this-mac/claude-3f9a codex --on beelink`
     Handoff(SessionHandoffArgs),
+    /// Wake a session's agent when its pull request needs it (checks fail, a review comes in, it conflicts, it ends): `muxin session watch this-mac/claude-3f9a`
+    Watch(SessionWatchArgs),
     /// End a session
     #[command(alias = "rm")]
     Stop(SessionIdArgs),
@@ -1247,6 +1249,9 @@ struct BoxNewArgs {
     /// Memory limit in GB
     #[arg(long, value_name = "GB")]
     memory: Option<u32>,
+    /// Watch its pull request: its agent is woken when the checks fail, a review comes in, it conflicts or it ends
+    #[arg(long)]
+    watch_pr: bool,
 }
 
 #[derive(Args)]
@@ -1317,6 +1322,20 @@ struct SessionIdArgs {
     agent: AgentArgs,
     /// Session id (<machine-id>/<name>) or unique name
     session_id: String,
+}
+
+#[derive(Args)]
+struct SessionWatchArgs {
+    #[command(flatten)]
+    agent: AgentArgs,
+    /// Session id (<machine-id>/<name>), unique name, or a box id. Default: the session this runs in
+    session_id: Option<String>,
+    /// The pull request's number (default: the session's own)
+    #[arg(long, value_name = "NUMBER")]
+    pr: Option<u64>,
+    /// Stop watching
+    #[arg(long)]
+    off: bool,
 }
 
 #[derive(Args)]
@@ -2176,6 +2195,8 @@ fn open(args: OpenArgs, runtime: &tokio::runtime::Runtime) -> u8 {
     {
         // The window is the one process that watches cloud machines for idleness.
         engine.start_cloud_idle_watch();
+        // And the one that tells sessions about the pull requests they watch.
+        engine.start_pr_watch();
         ui::run(engine, args.view, listener);
         0
     }
@@ -2991,6 +3012,10 @@ fn session(cmd: SessionCommand, runtime: &tokio::runtime::Runtime) -> u8 {
             let req = api::SessionHandoffRequest { session_id: a.session_id, agent: a.to, keep: a.keep, machine_id: a.on };
             run(runtime, &a.agent, async move |e| api::session_handoff(&e, req).await, cli::handed_off)
         }
+        SessionCommand::Watch(a) => {
+            let req = api::SessionWatchRequest { session_id: a.session_id, pr: a.pr, off: a.off };
+            run(runtime, &a.agent, async move |e| api::session_watch_pr(&e, req).await, |w| format!("{}: {}.\n", w.session_id, w.status))
+        }
         SessionCommand::Stop(a) => {
             let req = api::SessionRequest { session_id: a.session_id };
             run(runtime, &a.agent, async move |e| api::session_stop(&e, req).await, |r| format!("Stopped {}.\n", r.session_id))
@@ -3017,6 +3042,7 @@ fn boxes(cmd: BoxCommand, runtime: &tokio::runtime::Runtime) -> u8 {
                 cpus: a.cpus,
                 memory_gb: a.memory,
                 idle_minutes: a.idle,
+                watch_pr: a.watch_pr,
                 wait: true,
                 timeout_secs: None,
             };

@@ -62,19 +62,22 @@ const CONTEXT: &str = "Terminal";
 /// Keys the app binds without ⌘ that a terminal program needs, released in
 /// terminals. On Linux and Windows the app's shortcuts use Ctrl, so those go
 /// to the program too (the app's menu and ⌘ on macOS still work), except
-/// Ctrl+Shift ones and Ctrl+PageUp/PageDown, which terminals leave to the app.
-pub fn bind_keys(cx: &mut App) {
+/// Ctrl+Shift and Ctrl+Alt ones and Ctrl+PageUp/PageDown, which terminals leave
+/// to the app.
+pub fn key_bindings(a: &Appearance) -> Vec<KeyBinding> {
     let mut keys: Vec<String> = vec!["escape".into(), "/".into()];
     if !cfg!(target_os = "macos") {
-        keys.extend(super::shortcuts::terminal_ctrl_keys(cx));
+        keys.extend(super::shortcuts::terminal_ctrl_keys(a));
         keys.push("ctrl-q".into());
     }
-    cx.bind_keys(keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))));
-    cx.bind_keys(text_size_keys());
+    let mut out: Vec<KeyBinding> = keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))).collect();
+    // After those: the interface's size is on the same keys, and is one of them.
+    out.extend(text_size_keys());
+    out
 }
 
 /// The text's size, in a terminal (the interface's elsewhere: see `shortcuts::zoom_bindings`).
-pub fn text_size_keys() -> [KeyBinding; 4] {
+fn text_size_keys() -> [KeyBinding; 4] {
     [
         KeyBinding::new("secondary-=", IncreaseFontSize, Some(CONTEXT)),
         KeyBinding::new("secondary-+", IncreaseFontSize, Some(CONTEXT)),

@@ -20,7 +20,7 @@ use crate::ui::zoom::{points, px};
 use super::desktop_keys::{self, Mods, Os, ReleaseKey};
 use super::kit::{self, Button, ButtonStyle, spinner};
 use super::terminal::{ime::Composition, keys};
-use super::theme::ActiveTheme;
+use super::theme::{ActiveTheme, Appearance};
 use crate::fleet::Engine;
 use crate::fleet::desktop::{FRAME, INPUT, META, TILES, keysym};
 use crate::fleet::model::DisplayInfo;
@@ -34,37 +34,33 @@ const TAKEN: &str = "DesktopKeys";
 const TAKEN_CONTEXT: &str = "Desktop DesktopKeys";
 
 /// Keys that would otherwise run Muxin's own shortcuts go to the machine.
-pub fn bind_keys(cx: &mut App) {
+pub fn key_bindings(a: &Appearance) -> Vec<KeyBinding> {
     let mut keys: Vec<String> = ["escape", "/", "tab", "shift-tab"].map(String::from).to_vec();
     if cfg!(target_os = "macos") {
         keys.extend(["cmd-r", "cmd-t", "cmd-n", "cmd-f"].map(String::from));
     } else {
-        keys.extend(super::shortcuts::ctrl_keys(cx));
+        keys.extend(super::shortcuts::ctrl_keys(a));
     }
-    cx.bind_keys(keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))));
-    cx.bind_keys(zoom_keys());
+    keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT))).collect()
 }
 
 /// ⌘+, ⌘− and ⌘0 (Ctrl elsewhere) go to the machine, whose own apps have
-/// them: a browser there zooms, not Muxin.
+/// them: a browser there zooms, not Muxin. Bound after the interface's size and
+/// before the user's shortcuts: one of theirs on these keys still runs on a Mac.
 pub fn zoom_keys() -> [KeyBinding; 4] {
     ["secondary-=", "secondary-+", "secondary--", "secondary-0"].map(|k| KeyBinding::new(k, NoAction, Some(CONTEXT)))
 }
 
 /// While the keyboard's shortcuts go to the machine, so does every key Muxin
 /// has a shortcut on (⌘W, ⌘Q, ⌃1, the user's own): the release key gives
-/// them back. Bound after everything else, as it reads what's bound.
-pub fn bind_taken_keys(cx: &mut App) {
-    let mut keys: Vec<String> = {
-        let keymap = cx.key_bindings();
-        let keymap = keymap.borrow();
-        keymap.bindings().filter(|b| b.keystrokes().len() == 1).map(|b| b.keystrokes()[0].inner().unparse()).collect()
-    };
+/// them back. `bound` is everything else that's bound: these come after it.
+pub fn taken_bindings(bound: &[KeyBinding]) -> Vec<KeyBinding> {
+    let mut keys: Vec<String> = bound.iter().filter(|b| b.keystrokes().len() == 1).map(|b| b.keystrokes()[0].inner().unparse()).collect();
     // (Only what reads back as a key: binding one that doesn't would panic.)
     keys.retain(|k| gpui::Keystroke::parse(k).is_ok());
     keys.sort();
     keys.dedup();
-    cx.bind_keys(keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(TAKEN))));
+    keys.iter().map(|k| KeyBinding::new(k, NoAction, Some(TAKEN))).collect()
 }
 
 enum State {

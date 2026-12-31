@@ -17,7 +17,7 @@ use super::format;
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, icon, spinner};
 use super::settings::SettingsPage;
-use super::theme::{ActiveTheme, mono_font, Theme, ui_font};
+use super::theme::{ActiveTheme, Appearance, mono_font, Theme, ui_font};
 use super::workspaces::WorkspaceUi;
 use super::activity::{ActivityFilter, ActivityItem};
 use crate::fleet::workspaces::{CreateWorkspace, WorkspaceIsolation};
@@ -120,24 +120,24 @@ const PULSE_EVERY: Duration = Duration::from_secs(5);
 
 /// The app's shortcuts, as the user has them (see shortcuts.rs), and the
 /// few that don't change.
-pub fn bind_keys(cx: &mut App) {
-    let custom = super::shortcuts::bindings(cx);
-    cx.bind_keys(custom);
-    super::palette::bind_keys(cx);
+pub fn key_bindings(a: &Appearance) -> Vec<KeyBinding> {
+    let mut keys = super::shortcuts::bindings(a);
+    keys.extend(super::palette::key_bindings());
     // The Mac's own: hide and minimize (macOS adds Enter Full Screen itself).
     if cfg!(target_os = "macos") {
-        cx.bind_keys([
+        keys.extend([
             KeyBinding::new("cmd-h", HideApp, None),
             KeyBinding::new("alt-cmd-h", HideOthers, None),
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
     }
-    cx.bind_keys([
+    keys.extend([
         KeyBinding::new("secondary-q", Quit, None),
         KeyBinding::new("escape", Dismiss, Some(WORKSPACE)),
         // Not while typing in a text field (see input.rs), where "/" is a slash.
         KeyBinding::new("/", FocusFilter, Some("Root && !TextInput")),
     ]);
+    keys
 }
 
 pub fn menus() -> Vec<Menu> {

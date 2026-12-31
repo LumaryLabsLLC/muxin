@@ -111,7 +111,10 @@ pub fn machine_modifiers() -> &'static [(&'static str, &'static str)] {
 
 /// The keys for a shortcut now ("" when it has none).
 pub fn keys(cx: &App, id: &str) -> String {
-    let a = cx.global::<Appearance>();
+    keys_in(cx.global::<Appearance>(), id)
+}
+
+fn keys_in(a: &Appearance, id: &str) -> String {
     match a.shortcuts.get(id) {
         Some(k) => k.clone(),
         None if is_group(id) => group_default(id).into(),
@@ -139,7 +142,11 @@ pub fn machine_keys(cx: &App, n: usize) -> Option<String> {
 
 /// The keys that go to a group's n-th item (1-based), if any.
 pub fn group_keys(cx: &App, group: &str, n: usize) -> Option<String> {
-    let m = group_modifier(cx, group);
+    group_keys_in(cx.global::<Appearance>(), group, n)
+}
+
+fn group_keys_in(a: &Appearance, group: &str, n: usize) -> Option<String> {
+    let m = modifier(&keys_in(a, group));
     (!m.is_empty() && (1..=9).contains(&n)).then(|| format!("{m}-{n}"))
 }
 
@@ -320,9 +327,9 @@ fn zoom_bindings(a: &Appearance) -> Vec<KeyBinding> {
 }
 
 /// Every other shortcut, bound as the user has them. Keys that don't parse are skipped.
-pub fn bindings(cx: &App) -> Vec<KeyBinding> {
-    let first = |id: &str| ZOOM.contains(&id) && !changed(cx, id);
-    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| !first(s.id)).filter_map(|s| normalize(&keys(cx, s.id)).map(|k| (s.bind)(&k))).collect();
+pub fn bindings(a: &Appearance) -> Vec<KeyBinding> {
+    let first = |id: &str| ZOOM.contains(&id) && !a.shortcuts.contains_key(id);
+    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| !first(s.id)).filter_map(|s| normalize(&keys_in(a, s.id)).map(|k| (s.bind)(&k))).collect();
     let machines: [fn(&str) -> KeyBinding; 9] = [
         |k| KeyBinding::new(k, GoToMachine1, None),
         |k| KeyBinding::new(k, GoToMachine2, None),
@@ -335,7 +342,7 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
         |k| KeyBinding::new(k, GoToMachine9, None),
     ];
     for (i, bind) in machines.iter().enumerate() {
-        if let Some(k) = machine_keys(cx, i + 1).and_then(|k| normalize(&k)) {
+        if let Some(k) = group_keys_in(a, MACHINES, i + 1).and_then(|k| normalize(&k)) {
             out.push(bind(&k));
         }
     }
@@ -351,7 +358,7 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
         |k| KeyBinding::new(k, GoToSession9, None),
     ];
     for (i, bind) in sessions.iter().enumerate() {
-        if let Some(k) = group_keys(cx, SESSIONS, i + 1).and_then(|k| normalize(&k)) {
+        if let Some(k) = group_keys_in(a, SESSIONS, i + 1).and_then(|k| normalize(&k)) {
             out.push(bind(&k));
         }
     }
@@ -360,36 +367,53 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
 
 /// Every shortcut that uses Ctrl (Linux and Windows hand these to terminals
 /// and remote desktops, where Ctrl keys mean something).
-pub fn ctrl_keys(cx: &App) -> Vec<String> {
-    let mut keys: Vec<String> = ALL.iter().filter_map(|s| normalize(&keys(cx, s.id))).collect();
-    keys.extend(GROUPS.into_iter().flat_map(|g| (1..=9).filter_map(move |n| group_keys(cx, g, n).and_then(|k| normalize(&k)))));
+pub fn ctrl_keys(a: &Appearance) -> Vec<String> {
+    let mut keys: Vec<String> = ALL.iter().filter_map(|s| normalize(&keys_in(a, s.id))).collect();
+    keys.extend(GROUPS.into_iter().flat_map(|g| (1..=9).filter_map(move |n| group_keys_in(a, g, n).and_then(|k| normalize(&k)))));
     keys.retain(|k| k.split('-').any(|p| p == "ctrl"));
     keys
 }
 
 /// The Ctrl shortcuts a terminal program gets instead of the app: not those
 /// with Shift, or on PageUp and PageDown, which terminal apps keep for
-/// themselves too (herdr's keys on Linux and Windows are Ctrl+Shift ones).
-pub fn terminal_ctrl_keys(cx: &App) -> Vec<String> {
-    let mut keys = ctrl_keys(cx);
+/// themselves too (herdr's keys on Linux and Windows are Ctrl+Shift ones), nor
+/// those with Alt (Ctrl+Alt+→ goes from one terminal of a split to the next).
+pub fn terminal_ctrl_keys(a: &Appearance) -> Vec<String> {
+    let mut keys = ctrl_keys(a);
     keys.retain(|k| {
         let parts: Vec<&str> = k.split('-').collect();
-        !parts.contains(&"shift") && !matches!(parts.last(), Some(&"pageup") | Some(&"pagedown"))
+        !parts.contains(&"shift") && !parts.contains(&"alt") && !matches!(parts.last(), Some(&"pageup") | Some(&"pagedown"))
     });
     keys
 }
 
-/// Binds every key in the app. The order matters: of two bindings that match,
-/// the later one runs (see `zoom_bindings`).
+/// Every key in the app, in the order they're bound. The order matters: an
+/// app-wide key counts as deep as the focused view's own, and of two as deep
+/// GPUI runs the later one. So what a view keeps from the app comes after the
+/// app's shortcuts.
+fn all_bindings(a: &Appearance) -> Vec<KeyBinding> {
+    let mut out = zoom_bindings(a);
+    out.extend(super::desktop::zoom_keys());
+    out.extend(super::input::key_bindings());
+    out.extend(super::box_dialog::key_bindings());
+    // On a Mac a terminal keeps none of them (its programs don't get ⌘), and
+    // one the user put on the keys of its text size (⌘0) wins there.
+    if cfg!(target_os = "macos") {
+        out.extend(super::terminal::key_bindings(a));
+        out.extend(super::root::key_bindings(a));
+    } else {
+        out.extend(super::root::key_bindings(a));
+        out.extend(super::terminal::key_bindings(a));
+    }
+    out.extend(super::desktop::key_bindings(a));
+    out.extend(super::desktop::taken_bindings(&out));
+    out
+}
+
+/// Binds every key in the app.
 pub fn bind_all(cx: &mut App) {
-    let zoom = zoom_bindings(cx.global::<Appearance>());
-    cx.bind_keys(zoom);
-    super::input::bind_keys(cx);
-    super::box_dialog::bind_keys(cx);
-    super::terminal::bind_keys(cx);
-    super::desktop::bind_keys(cx);
-    super::root::bind_keys(cx);
-    super::desktop::bind_taken_keys(cx);
+    let keys = all_bindings(cx.global::<Appearance>());
+    cx.bind_keys(keys);
 }
 
 /// Binds every key in the app again, after the user changed a shortcut, and
@@ -465,39 +489,187 @@ mod tests {
     use super::*;
     use gpui::{KeyContext, Keymap};
 
-    /// What a key does with the focus in `contexts` (from the window in).
-    fn runs(bindings: Vec<KeyBinding>, key: &str, contexts: &[&str]) -> Option<&'static str> {
+    /// The app's keys, with these shortcuts changed by the user.
+    fn keymap(own: &[(&str, &str)]) -> Keymap {
+        let mut a = Appearance::default();
+        a.shortcuts.extend(own.iter().map(|(id, k)| (id.to_string(), k.to_string())));
+        Keymap::new(all_bindings(&a))
+    }
+
+    /// What `key` runs with the focus in the last of `contexts` (they go from
+    /// the window in): None when the focused view gets the key itself.
+    fn runs(keymap: &Keymap, key: &str, contexts: &[&str]) -> Option<&'static str> {
         let contexts: Vec<KeyContext> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
-        let (found, _) = Keymap::new(bindings).bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
-        found.first().map(|b| b.action().name())
+        let (found, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+        found.first().map(|b| b.action().name().rsplit("::").next().unwrap())
+    }
+
+    const WINDOW: &[&str] = &["Root"];
+    const TERMINAL: &[&str] = &["Root", "Terminal"];
+    const DESKTOP: &[&str] = &["Root", "Desktop"];
+    const TAKEN_DESKTOP: &[&str] = &["Root", "Desktop DesktopKeys"];
+    const FIELD: &[&str] = &["Root", "TextInput"];
+
+    /// Every preset, and keys of the user's own on top of Muxin's.
+    fn keymaps() -> Vec<(&'static str, Appearance)> {
+        let with = |keys: &[(&str, &str)]| {
+            let mut a = Appearance::default();
+            a.shortcuts.extend(keys.iter().map(|(id, k)| (id.to_string(), k.to_string())));
+            a
+        };
+        let herdr: Vec<(&str, &str)> = all_ids().map(|id| (id, PRESETS[1].keys_for(id))).filter(|(id, k)| !is_default(id, k)).collect();
+        vec![("Muxin", with(&[])), ("herdr", with(&herdr)), ("own", with(&[("jobs", "ctrl-g"), ("usage", "ctrl-shift-g"), ("rename", "ctrl-alt-g"), ("back", "ctrl-pageup")]))]
+    }
+
+    /// The keys of a terminal's text size, and of the interface's by default.
+    const SIZE: [(&str, &str, &str); 4] = [
+        ("secondary-=", "ZoomIn", "IncreaseFontSize"),
+        ("secondary-+", "ZoomIn", "IncreaseFontSize"),
+        ("secondary--", "ZoomOut", "DecreaseFontSize"),
+        ("secondary-0", "ZoomReset", "ResetFontSize"),
+    ];
+
+    fn on_text_size(k: &str) -> bool {
+        SIZE.iter().any(|(s, ..)| normalize(s).as_deref() == Some(k))
+    }
+
+    /// GPUI runs the later of two bindings that match, unless the earlier is
+    /// deeper; and one with no context is as deep as the focused view's.
+    #[test]
+    fn of_an_app_wide_key_and_a_views_the_later_wins() {
+        let app = || KeyBinding::new("ctrl-p", QuickOpen, None);
+        let view = || KeyBinding::new("ctrl-p", gpui::NoAction, Some("Terminal"));
+        assert_eq!(runs(&Keymap::new(vec![view(), app()]), "ctrl-p", TERMINAL), Some("QuickOpen"));
+        assert_eq!(runs(&Keymap::new(vec![app(), view()]), "ctrl-p", TERMINAL), None);
+        assert_eq!(runs(&Keymap::new(vec![app(), view()]), "ctrl-p", WINDOW), Some("QuickOpen"));
+    }
+
+    #[test]
+    fn on_linux_and_windows_a_terminals_program_gets_the_ctrl_keys() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            for k in terminal_ctrl_keys(&a).into_iter().filter(|k| !on_text_size(k)) {
+                assert_eq!(runs(&map, &k, TERMINAL), None, "{name}: {k} in a terminal");
+                assert!(runs(&map, &k, WINDOW).is_some(), "{name}: {k} in the window");
+            }
+            assert_eq!(runs(&map, "ctrl-q", TERMINAL), None, "{name}");
+            assert_eq!(runs(&map, "ctrl-q", WINDOW), Some("Quit"), "{name}");
+            // The rest still work in a terminal: with Shift or Alt, on
+            // PageUp and PageDown, and those without Ctrl.
+            let released = terminal_ctrl_keys(&a);
+            for b in bindings(&a) {
+                let k = b.keystrokes()[0].inner().unparse();
+                if !released.contains(&k) {
+                    assert_eq!(runs(&map, &k, TERMINAL), runs(&map, &k, WINDOW), "{name}: {k} in a terminal");
+                }
+            }
+        }
+        let map = keymap(&[]);
+        for k in ["p", "n", "t", "r", "d", "f", "b", "j", "[", "]", ",", "1", "9"] {
+            assert_eq!(runs(&map, &format!("ctrl-{k}"), TERMINAL), None, "ctrl-{k}");
+        }
+        for (k, action) in [
+            ("ctrl-shift-p", "CommandPalette"),
+            ("ctrl-shift-d", "SplitDown"),
+            ("ctrl-shift-w", "ClosePane"),
+            ("ctrl-alt-right", "NextPane"),
+            ("ctrl-alt-left", "PreviousPane"),
+            ("alt-1", "ShowOverview"),
+            ("alt-pagedown", "NextDesktop"),
+        ] {
+            assert_eq!(runs(&map, k, TERMINAL), Some(action), "{k}");
+        }
+        assert_eq!(runs(&keymap(&[("jobs", "ctrl-g")]), "ctrl-g", TERMINAL), None);
+        assert_eq!(runs(&keymap(&[("jobs", "ctrl-pageup")]), "ctrl-pageup", TERMINAL), Some("ShowJobs"));
+    }
+
+    #[test]
+    fn on_a_mac_shortcuts_work_in_a_terminal() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            for b in bindings(&a) {
+                let k = b.keystrokes()[0].inner().unparse();
+                assert_eq!(runs(&map, &k, TERMINAL), runs(&map, &k, WINDOW), "{name}: {k} in a terminal");
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminals_own_keys() {
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            assert_eq!(runs(&map, "escape", TERMINAL), None, "{name}");
+            assert_eq!(runs(&map, "/", TERMINAL), None, "{name}");
+        }
     }
 
     #[test]
     fn zoom_gives_way_to_terminals_desktops_and_the_users_own_keys() {
-        let mut a = Appearance::default();
-        let bound = |a: &Appearance| {
-            let mut all = zoom_bindings(a);
-            all.extend(super::super::terminal::text_size_keys());
-            all.extend(super::super::desktop::zoom_keys());
-            all
-        };
-        for (key, zoom, text) in [
-            ("secondary-=", "ZoomIn", "IncreaseFontSize"),
-            ("secondary-+", "ZoomIn", "IncreaseFontSize"),
-            ("secondary--", "ZoomOut", "DecreaseFontSize"),
-            ("secondary-0", "ZoomReset", "ResetFontSize"),
-        ] {
-            let named = |contexts: &[&str]| runs(bound(&a), key, contexts).map(|n| n.rsplit("::").next().unwrap());
-            assert_eq!(named(&["Root"]), Some(zoom), "{key} in the window");
-            assert_eq!(named(&["Root", "TextInput"]), Some(zoom), "{key} in a text field");
-            assert_eq!(named(&["Root", "Terminal"]), Some(text), "{key} in a terminal");
-            assert_eq!(named(&["Root", "Desktop"]), None, "{key} goes to a desktop's machine");
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            for (k, zoom, text) in SIZE {
+                assert_eq!(runs(&map, k, WINDOW), Some(zoom), "{name}: {k} in the window");
+                assert_eq!(runs(&map, k, FIELD), Some(zoom), "{name}: {k} in a text field");
+                assert_eq!(runs(&map, k, TERMINAL), Some(text), "{name}: {k} in a terminal");
+                assert_eq!(runs(&map, k, DESKTOP), None, "{name}: {k} goes to a desktop's machine");
+                assert_eq!(runs(&map, k, TAKEN_DESKTOP), None, "{name}: {k} goes to a desktop's machine");
+            }
         }
-        // A key of the user's own: only that one leaves the ones bound first.
-        a.shortcuts.insert("zoom-in".into(), "f9".into());
-        assert_eq!(runs(bound(&a), "secondary-=", &["Root"]), None);
-        assert_eq!(runs(bound(&a), "secondary-+", &["Root"]), None);
-        assert!(runs(bound(&a), "secondary--", &["Root"]).is_some());
+        // The interface's size on a key of the user's own: only that one leaves.
+        let moved = keymap(&[("zoom-in", "f9")]);
+        assert_eq!(runs(&moved, "f9", WINDOW), Some("ZoomIn"));
+        assert_eq!(runs(&moved, "secondary-=", WINDOW), None);
+        assert_eq!(runs(&moved, "secondary-+", WINDOW), None);
+        assert_eq!(runs(&moved, "secondary--", WINDOW), Some("ZoomOut"));
+        assert_eq!(runs(&moved, "secondary-=", TERMINAL), Some("IncreaseFontSize"));
+        // A shortcut of the user's on one of these keys.
+        let own = keymap(&[("jobs", "secondary-0")]);
+        assert_eq!(runs(&own, "secondary-0", WINDOW), Some("ShowJobs"));
+        // Off a Mac it's a Ctrl shortcut, which terminals and desktops keep.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(runs(&own, "secondary-0", TERMINAL), Some(if mac { "ShowJobs" } else { "ResetFontSize" }));
+        assert_eq!(runs(&own, "secondary-0", DESKTOP), mac.then_some("ShowJobs"));
+    }
+
+    #[test]
+    fn a_desktops_machine_gets_its_keys() {
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            let mut keys: Vec<String> = ["escape", "/", "tab", "shift-tab"].map(String::from).to_vec();
+            if cfg!(target_os = "macos") {
+                keys.extend(["cmd-r", "cmd-t", "cmd-n", "cmd-f"].map(String::from));
+            } else {
+                keys.extend(ctrl_keys(&a));
+            }
+            for k in &keys {
+                assert_eq!(runs(&map, k, DESKTOP), None, "{name}: {k} on a desktop");
+            }
+            for b in bindings(&a) {
+                let k = b.keystrokes()[0].inner().unparse();
+                if !keys.contains(&k) {
+                    assert_eq!(runs(&map, &k, DESKTOP), runs(&map, &k, WINDOW), "{name}: {k} on a desktop");
+                }
+                // Every one of them, while the machine has the keyboard's shortcuts.
+                assert_eq!(runs(&map, &k, TAKEN_DESKTOP), None, "{name}: {k} on a desktop with the shortcuts");
+            }
+            assert_eq!(runs(&map, "secondary-q", DESKTOP), Some("Quit"), "{name}");
+            assert_eq!(runs(&map, "secondary-q", TAKEN_DESKTOP), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn text_fields_and_the_palette_have_their_keys() {
+        let map = keymap(&[]);
+        assert_eq!(runs(&map, "secondary-a", FIELD), Some("SelectAll"));
+        assert_eq!(runs(&map, "secondary-v", FIELD), Some("Paste"));
+        assert_eq!(runs(&map, "secondary-p", FIELD), Some("QuickOpen"));
+        assert_eq!(runs(&map, "up", &["Root", "Palette", "TextInput"]), Some("PaletteUp"));
     }
 
     #[test]

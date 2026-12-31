@@ -543,6 +543,8 @@ pub struct Root {
     pub(super) palette: Option<super::palette::Palette>,
     /// Focus the root on the next render (the focused terminal went away).
     refocus: bool,
+    /// What had the keyboard before the palette or a dialog took it.
+    focus_before: Option<FocusHandle>,
     /// The newest session notice already announced (None until the first snapshot).
     last_notice: Option<u64>,
     window_active: bool,
@@ -752,6 +754,7 @@ impl Root {
             offline_details: Default::default(),
             last_notice: None,
             refocus: false,
+            focus_before: None,
             context_menu: None,
             app_windows: Default::default(),
             palette: None,
@@ -2200,49 +2203,93 @@ impl Root {
             Modal::Recipe(d) => d.read(cx).first_focus(cx),
             Modal::Licenses(d) => d.focus_handle(cx),
         };
-        window.focus(&focus);
+        self.lend_focus(&focus, window, cx);
         self.modal = Some(modal);
         cx.notify();
     }
 
+    /// Gives the keyboard to the palette or a dialog that's opening;
+    /// `after_closing` gives it back. Call it before the new one is set.
+    pub(super) fn lend_focus(&mut self, to: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        // One opened from another (a dialog, by a command in the palette):
+        // it goes back to what had it before the first.
+        if self.palette.is_none() && self.modal.is_none() && self.focus_before.is_none() {
+            self.focus_before = window.focused(cx);
+        }
+        window.focus(to);
+    }
+
+    /// The palette or a dialog closed: does what was picked in it (`run`), then
+    /// gives the keyboard back to the terminal, desktop or text field that had it.
+    pub(super) fn after_closing(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>)) {
+        let page = self.route.clone();
+        window.focus(&self.focus);
+        run(self, window, cx);
+        // Another one opened: it has the keyboard, and gives it back.
+        if self.modal.is_some() {
+            return;
+        }
+        // A dialog opened over the palette (by a shortcut): it's still there.
+        if let Some(p) = &self.palette {
+            window.focus(&p.focus_handle(cx));
+            return;
+        }
+        let before = self.focus_before.take().filter(|f| self.focus.contains(f, window));
+        match focus_next(!self.focus.is_focused(window), self.route != page, before.is_some()) {
+            FocusNext::Stays => {}
+            FocusNext::Page => self.focus_page(window, cx),
+            FocusNext::Before => {
+                if let Some(f) = before {
+                    window.focus(&f);
+                }
+            }
+        }
+    }
+
+    /// A session page types into its terminal, a desktop into the machine;
+    /// other pages take keys at the root.
+    fn focus_page(&self, window: &mut Window, cx: &App) {
+        let view = match &self.route {
+            Route::Session(id) => self.terminals.get(id).map(|t| t.focus_handle(cx)),
+            Route::Desktop(id) => self.desktops.get(id).map(|d| d.focus_handle(cx)),
+            _ => None,
+        };
+        window.focus(view.as_ref().unwrap_or(&self.focus));
+    }
+
     pub(super) fn on_dialog_event<D>(&mut self, _: &Entity<D>, event: &DialogEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
-        match event {
+        self.after_closing(window, cx, |this, window, cx| match event {
             DialogEvent::Dismissed => {}
-            DialogEvent::OperationStarted(op) => self.show_operation(*op, cx),
-            DialogEvent::MachineAdded(id) => self.navigate(Route::Machine(id.clone()), window, cx),
-            DialogEvent::OpenSettings => self.open_settings_tab(super::settings::SettingsTab::GitHub, window, cx),
-            DialogEvent::OpenCloudSettings => self.open_settings_tab(super::settings::SettingsTab::Cloud, window, cx),
-            DialogEvent::NewCloudMachine => self.show_cloud_dialog(window, cx),
+            DialogEvent::OperationStarted(op) => this.show_operation(*op, cx),
+            DialogEvent::MachineAdded(id) => this.navigate(Route::Machine(id.clone()), window, cx),
+            DialogEvent::OpenSettings => this.open_settings_tab(super::settings::SettingsTab::GitHub, window, cx),
+            DialogEvent::OpenCloudSettings => this.open_settings_tab(super::settings::SettingsTab::Cloud, window, cx),
+            DialogEvent::NewCloudMachine => this.show_cloud_dialog(window, cx),
             DialogEvent::JoinShare(link) => {
-                let _ = self.show_join(link.clone(), window, cx);
+                let _ = this.show_join(link.clone(), window, cx);
             }
-            DialogEvent::NewVm => self.show_vm_dialog(None, window, cx),
+            DialogEvent::NewVm => this.show_vm_dialog(None, window, cx),
             DialogEvent::ScheduleSaved => {
-                self.notify_user("Scheduled".to_string(), false, cx);
-                self.navigate(Route::Schedules, window, cx);
+                this.notify_user("Scheduled".to_string(), false, cx);
+                this.navigate(Route::Schedules, window, cx);
             }
             DialogEvent::BoxStarted(op) => {
-                self.show_operation(*op, cx);
-                self.navigate(Route::Boxes, window, cx);
+                this.show_operation(*op, cx);
+                this.navigate(Route::Boxes, window, cx);
             }
             DialogEvent::Handoff { session, agent, machine, keep } => {
                 if let Some(a) = crate::fleet::sessions::agent(agent) {
-                    self.handoff_session(session, a.id, machine.clone(), *keep, window, cx);
+                    this.handoff_session(session, a.id, machine.clone(), *keep, window, cx);
                 }
             }
-            DialogEvent::CreateWorkspace(req, iso) => self.create_workspace(req.clone(), iso.clone(), window, cx),
-            DialogEvent::StartInWorkspace(req, session) => self.start_in_workspace(req.clone(), session.clone(), window, cx),
-            DialogEvent::StartInNewVm(vm, workspace, session) => self.start_in_new_vm(vm.clone(), workspace.clone(), session.clone(), window, cx),
-            DialogEvent::DisplayAdded(machine, display) => self.show_display(machine.clone(), Some(display.clone()), window, cx),
-            DialogEvent::JoinedShare(handle) => self.open_joined(handle, window, cx),
-            DialogEvent::StartSession(req) => {
-                self.start_session(req.clone(), window, cx);
-                cx.notify();
-                return;
-            }
-        }
-        window.focus(&self.focus);
+            DialogEvent::CreateWorkspace(req, iso) => this.create_workspace(req.clone(), iso.clone(), window, cx),
+            DialogEvent::StartInWorkspace(req, session) => this.start_in_workspace(req.clone(), session.clone(), window, cx),
+            DialogEvent::StartInNewVm(vm, workspace, session) => this.start_in_new_vm(vm.clone(), workspace.clone(), session.clone(), window, cx),
+            DialogEvent::DisplayAdded(machine, display) => this.show_display(machine.clone(), Some(display.clone()), window, cx),
+            DialogEvent::JoinedShare(handle) => this.open_joined(handle, window, cx),
+            DialogEvent::StartSession(req) => this.start_session(req.clone(), window, cx),
+        });
         cx.notify();
     }
 
@@ -2458,7 +2505,7 @@ impl Root {
             return;
         }
         if self.modal.take().is_some() {
-            window.focus(&self.focus);
+            self.after_closing(window, cx, |_, _, _| {});
         }
         cx.notify();
     }
@@ -4339,10 +4386,7 @@ impl Render for Root {
         }
         if std::mem::take(&mut self.refocus) {
             // Moved to another pane of a split: its terminal; else the page.
-            match &self.route {
-                Route::Session(id) if self.terminals.contains_key(id) => window.focus(&self.terminals[id].focus_handle(cx)),
-                _ => window.focus(&self.focus),
-            }
+            self.focus_page(window, cx);
         }
         let window_height = f32::from(window.viewport_size().height);
         // Dialogs sit lower on tall windows and scroll when they don't fit.
@@ -4692,9 +4736,47 @@ fn tree_row(theme: &Theme, row: AnyElement, indent: f32, rails: &[usize], elbow:
         .into_any_element()
 }
 
+/// Where the keyboard goes once the palette or a dialog has closed.
+#[derive(Debug, PartialEq)]
+enum FocusNext {
+    /// Where it is: what was picked put it there.
+    Stays,
+    /// Back to what had it before.
+    Before,
+    /// To the page: what had it before is gone (its session ended meanwhile).
+    Page,
+}
+
+/// `moved`: what was picked gave the keyboard to something. `other_page`: it
+/// went to another page. `there`: what had it before still shows.
+fn focus_next(moved: bool, other_page: bool, there: bool) -> FocusNext {
+    if moved || other_page {
+        FocusNext::Stays
+    } else if there {
+        FocusNext::Before
+    } else {
+        FocusNext::Page
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::step_round;
+    use super::{FocusNext, focus_next, step_round};
+
+    #[test]
+    fn the_keyboard_goes_back_when_the_palette_or_a_dialog_closes() {
+        // Escape, Cancel, or a command that leaves the keyboard alone.
+        assert_eq!(focus_next(false, false, true), FocusNext::Before);
+        // The session it was in ended while the palette was open.
+        assert_eq!(focus_next(false, false, false), FocusNext::Page);
+        for there in [true, false] {
+            // A session picked, or a command for a text field.
+            assert_eq!(focus_next(true, false, there), FocusNext::Stays);
+            assert_eq!(focus_next(true, true, there), FocusNext::Stays);
+            // A page that takes keys at the root, like Activity.
+            assert_eq!(focus_next(false, true, there), FocusNext::Stays);
+        }
+    }
 
     #[test]
     fn steps_round() {

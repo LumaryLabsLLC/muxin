@@ -2,7 +2,7 @@
 //! command. One search box for both, like an editor's; both shortcuts can be
 //! changed in Settings › Keyboard.
 
-use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*, px};
 
 use super::format;
 use super::input::{InputEvent, TextInput};
@@ -18,6 +18,10 @@ mod recipes;
 actions!(palette, [PaletteUp, PaletteDown]);
 
 const CONTEXT: &str = "Palette";
+/// Its search field, where its keys are bound: as deep as the app-wide
+/// shortcuts count, so that Ctrl+P and Ctrl+N (which are two of those on Linux
+/// and Windows) move through the list here. On the palette itself they'd lose.
+const FIELD: &str = "Palette > TextInput";
 const WIDTH: f32 = 640.;
 /// A row's inset from the panel, and its own padding: the search icon and the
 /// hints line up with the rows' icons.
@@ -31,10 +35,10 @@ const TEXT_WIDTH: f32 = WIDTH - 2. * EDGE - 22. - 2. * 12. - 120.;
 
 pub fn key_bindings() -> [KeyBinding; 4] {
     [
-        KeyBinding::new("up", PaletteUp, Some(CONTEXT)),
-        KeyBinding::new("down", PaletteDown, Some(CONTEXT)),
-        KeyBinding::new("ctrl-p", PaletteUp, Some(CONTEXT)),
-        KeyBinding::new("ctrl-n", PaletteDown, Some(CONTEXT)),
+        KeyBinding::new("up", PaletteUp, Some(FIELD)),
+        KeyBinding::new("down", PaletteDown, Some(FIELD)),
+        KeyBinding::new("ctrl-p", PaletteUp, Some(FIELD)),
+        KeyBinding::new("ctrl-n", PaletteDown, Some(FIELD)),
     ]
 }
 
@@ -52,6 +56,12 @@ pub struct Palette {
     #[cfg(feature = "recipes")]
     recipes: recipes::State,
     _changes: Subscription,
+}
+
+impl Focusable for Palette {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,7 +187,7 @@ fn word_score(word: &str, text: &str) -> Option<i32> {
 
 impl Root {
     /// Opens the palette: commands (`commands`) or places. The same shortcut
-    /// again closes it.
+    /// again closes it (but Ctrl+P, on Linux and Windows, goes up its list).
     pub(super) fn open_palette(&mut self, commands: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() {
             return;
@@ -207,7 +217,7 @@ impl Root {
             InputEvent::Submit => this.run_palette_item(None, window, cx),
             InputEvent::Cancel => this.close_palette(window, cx),
         });
-        window.focus(&input.focus_handle(cx));
+        self.lend_focus(&input.focus_handle(cx), window, cx);
         self.context_menu = None;
         let query = input.read(cx).text().to_string();
         self.palette = Some(Palette {
@@ -233,13 +243,18 @@ impl Root {
 
     /// Closes it; a theme being previewed goes back to the one before.
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.palette.take() {
-            if let Some((before, _)) = p.themes {
-                theme::preview_appearance(window, cx, before);
-            }
-            window.focus(&self.focus);
-            cx.notify();
+        self.close_palette_and(window, cx, |_, _, _| {});
+    }
+
+    /// Closes it and runs what was picked in it. The keyboard goes back to what
+    /// had it before, unless that moved it or went to another page.
+    fn close_palette_and(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>)) {
+        let Some(p) = self.palette.take() else { return };
+        if let Some((before, _)) = p.themes {
+            theme::preview_appearance(window, cx, before);
         }
+        self.after_closing(window, cx, run);
+        cx.notify();
     }
 
     /// The selected row: the one picked for this text, else the best match.
@@ -318,49 +333,48 @@ impl Root {
             }
             _ => {}
         }
-        self.close_palette(window, cx);
-        match run {
-            Run::Go(route) => self.navigate(route, window, cx),
-            Run::Screen(machine, display) => self.show_display(machine, display, window, cx),
-            Run::Connect(machine) => self.set_machine_connected(&machine, true, cx),
-            Run::Snippet(command) => self.palette_snippet(&command, window, cx),
+        self.close_palette_and(window, cx, |this, window, cx| match run {
+            Run::Go(route) => this.navigate(route, window, cx),
+            Run::Screen(machine, display) => this.show_display(machine, display, window, cx),
+            Run::Connect(machine) => this.set_machine_connected(&machine, true, cx),
+            Run::Snippet(command) => this.palette_snippet(&command, window, cx),
             Run::Do(c) => match c {
-                Command::AddMachine => self.show_add_machine(window, cx),
-                Command::NewCloudMachine => self.show_cloud_dialog(window, cx),
-                Command::NewVm => self.show_vm_dialog(None, window, cx),
-                Command::NewSchedule => self.show_schedule_dialog(None, window, cx),
-                Command::NewSession => self.show_new_session(None, window, cx),
+                Command::AddMachine => this.show_add_machine(window, cx),
+                Command::NewCloudMachine => this.show_cloud_dialog(window, cx),
+                Command::NewVm => this.show_vm_dialog(None, window, cx),
+                Command::NewSchedule => this.show_schedule_dialog(None, window, cx),
+                Command::NewSession => this.show_new_session(None, window, cx),
                 Command::JoinShare => {
-                    self.show_join(None, window, cx);
+                    this.show_join(None, window, cx);
                 }
-                Command::Share => match self.route.clone() {
-                    Route::Session(id) => self.show_share(&id, window, cx),
-                    Route::Machine(id) => self.show_share(&format!("machine:{id}"), window, cx),
+                Command::Share => match this.route.clone() {
+                    Route::Session(id) => this.show_share(&id, window, cx),
+                    Route::Machine(id) => this.show_share(&format!("machine:{id}"), window, cx),
                     _ => {}
                 },
-                Command::NewWorkspace => self.show_new_workspace(None, window, cx),
-                Command::CopyFiles => self.show_copy_files(None, None, window, cx),
-                Command::NewSnippet => self.show_snippet_dialog(None, None, window, cx),
-                Command::CheckMachines => self.engine.trigger_check(None),
-                Command::SyncGitHub => self.engine.trigger_sync(),
-                Command::ToggleSidebar => self.toggle_sidebar(cx),
+                Command::NewWorkspace => this.show_new_workspace(None, window, cx),
+                Command::CopyFiles => this.show_copy_files(None, None, window, cx),
+                Command::NewSnippet => this.show_snippet_dialog(None, None, window, cx),
+                Command::CheckMachines => this.engine.trigger_check(None),
+                Command::SyncGitHub => this.engine.trigger_sync(),
+                Command::ToggleSidebar => this.toggle_sidebar(cx),
                 Command::NextDesktop => window.dispatch_action(Box::new(super::root::NextDesktop), cx),
                 Command::PreviousDesktop => window.dispatch_action(Box::new(super::root::PreviousDesktop), cx),
                 Command::Back => window.dispatch_action(Box::new(super::root::GoBack), cx),
                 Command::Forward => window.dispatch_action(Box::new(super::root::GoForward), cx),
-                Command::Settings(tab) => self.open_settings_tab(tab, window, cx),
+                Command::Settings(tab) => this.open_settings_tab(tab, window, cx),
                 Command::Theme(mode) => theme::update_appearance(window, cx, |a, _| a.mode = mode),
                 Command::ChooseTheme => {}
                 Command::Rename => {
-                    if let Some((target, _)) = self.rename_target() {
-                        self.show_rename(target, window, cx)
+                    if let Some((target, _)) = this.rename_target() {
+                        this.show_rename(target, window, cx)
                     }
                 }
             },
             Run::Theme(_) => {}
             #[cfg(feature = "recipes")]
             Run::Recipe(_) => {}
-        }
+        });
     }
 
     /// What the palette lists for its query, best first.

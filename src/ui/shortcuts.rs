@@ -483,6 +483,7 @@ mod tests {
     const DESKTOP: &[&str] = &["Root", "Desktop"];
     const TAKEN_DESKTOP: &[&str] = &["Root", "Desktop DesktopKeys"];
     const FIELD: &[&str] = &["Root", "TextInput"];
+    const PALETTE: &[&str] = &["Root", "Palette", "TextInput"];
 
     /// Every preset, and keys of the user's own on top of Muxin's.
     fn keymaps() -> Vec<(&'static str, Appearance)> {
@@ -608,7 +609,30 @@ mod tests {
         assert_eq!(runs(&map, "secondary-a", FIELD), Some("SelectAll"));
         assert_eq!(runs(&map, "secondary-v", FIELD), Some("Paste"));
         assert_eq!(runs(&map, "secondary-p", FIELD), Some("QuickOpen"));
-        assert_eq!(runs(&map, "up", &["Root", "Palette", "TextInput"]), Some("PaletteUp"));
+    }
+
+    /// Ctrl+P and Ctrl+N go up and down its list, as the arrows do, also where
+    /// they're the app's own shortcuts (Linux and Windows, or the user's).
+    #[test]
+    fn the_palettes_list_has_its_keys() {
+        let own = Keymap::new(all_bindings(&{
+            let mut a = Appearance::default();
+            a.shortcuts.extend([("quick-open".to_string(), "ctrl-p".to_string()), ("add-machine".to_string(), "ctrl-n".to_string())]);
+            a
+        }));
+        assert_eq!(runs(&own, "ctrl-p", FIELD), Some("QuickOpen"));
+        assert_eq!(runs(&own, "ctrl-n", FIELD), Some("AddMachine"));
+        let mut maps: Vec<(&str, Keymap)> = keymaps().into_iter().map(|(name, a)| (name, Keymap::new(all_bindings(&a)))).collect();
+        maps.push(("on its keys", own));
+        for (name, map) in &maps {
+            for (k, action) in [("up", "PaletteUp"), ("down", "PaletteDown"), ("ctrl-p", "PaletteUp"), ("ctrl-n", "PaletteDown")] {
+                assert_eq!(runs(map, k, PALETTE), Some(action), "{name}: {k}");
+            }
+            // The rest is the text field's, and the app's.
+            for k in ["enter", "escape", "secondary-a", "secondary-shift-p"] {
+                assert_eq!(runs(map, k, PALETTE), runs(map, k, FIELD), "{name}: {k}");
+            }
+        }
     }
 
     #[test]

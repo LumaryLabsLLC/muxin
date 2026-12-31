@@ -339,9 +339,9 @@ impl Engine {
         let password = password_for(&spec.id);
         // A process: stopped (TERM) or killed (KILL).
         let request = if service.kind == "process" {
-            json!({ "op": "process_signal", "pid": service.target.parse::<u64>().unwrap_or(0), "signal": if action == "kill" { "KILL" } else { "TERM" }, "password": password.as_deref().unwrap_or("") })
+            json!({ "op": "process_signal", "pid": service.target.parse::<u64>().unwrap_or(0), "signal": if action == "kill" { "KILL" } else { "TERM" }, "password": password.as_str() })
         } else {
-            json!({ "op": "service_action", "kind": service.kind, "target": service.target, "user": service.user, "action": action, "password": password.as_deref().unwrap_or("") })
+            json!({ "op": "service_action", "kind": service.kind, "target": service.target, "user": service.user, "action": action, "password": password.as_str() })
         };
         let reply = super::sessions::agent::ctl_reply(&spec, &request).await?;
         if reply["ok"].as_bool() != Some(true) {
@@ -356,7 +356,7 @@ impl Engine {
         let (spec, probe) = self.machine(machine_id).ok_or_else(|| format!("No machine called {machine_id}."))?;
         super::sessions::agent::ensure(&spec, probe.as_ref()).await?;
         let password = password_for(&spec.id);
-        let request = json!({ "op": "machine_power", "action": action, "password": password.as_deref().unwrap_or("") });
+        let request = json!({ "op": "machine_power", "action": action, "password": password.as_str() });
         let reply = super::sessions::agent::ctl_reply(&spec, &request).await?;
         if reply["ok"].as_bool() == Some(true) {
             return Ok(());

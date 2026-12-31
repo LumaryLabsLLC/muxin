@@ -4466,6 +4466,7 @@ dependencies = [
  "winresource",
  "x11rb",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

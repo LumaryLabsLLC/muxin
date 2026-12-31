@@ -77,6 +77,7 @@ fn watch_a_machine_that_sleeps() {
         std::fs::write(dir.join("config.toml"), format!("[[machine]]\nname = \"Sleep test\"\nhost = \"{host}\"\n")).unwrap();
     }
     // ssh signs in as it does for the app: with the user's ssh agent.
+    #[cfg(unix)]
     crate::probe::find_ssh_agent();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     runtime.block_on(async {

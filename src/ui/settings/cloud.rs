@@ -1,8 +1,9 @@
 //! Settings › Cloud: how Muxin signs in to DigitalOcean, what new cloud
 //! machines come with, and what happens to ones nobody is using.
 
-use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::SettingsPage;
 use crate::cloud::usage::CloudUsage;
 use crate::cloud::{CloudOptions, TAILSCALE_KEY, secrets};

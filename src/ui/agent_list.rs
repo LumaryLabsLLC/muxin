@@ -4,8 +4,9 @@
 //! own, and Settings › General › Agents turns it off. The order and the tree's
 //! lines are fleet::sessions::list's.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::kit;
 use super::root::{Root, Route};
 use super::sessions::mark_view;
@@ -36,7 +37,7 @@ fn helper_pad(depth: usize) -> f32 {
 impl Root {
     /// The Agents section, or nothing when it's turned off or no machine has
     /// an agent session (or none matches the sidebar's search).
-    pub(super) fn agents_section(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn agents_section(&self, scrolls: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // (Not while the sidebar lists desktops only.)
         if !cx.global::<Appearance>().sidebar_agents || cx.global::<Appearance>().sidebar_desktops_only {
             return None;
@@ -65,15 +66,16 @@ impl Root {
             })
             .collect();
         // Its own scrolling, up to a share of the window: it stays in view
-        // however long the machines above it get.
-        let max_h = (f32::from(window.viewport_size().height) * 0.4).max(ROW_H * 3.);
+        // however long the machines above it get. (Not in a low window, whose
+        // whole sidebar scrolls: see `render_sidebar`.)
+        let max_h = (points(window.viewport_size().height) * 0.4).max(ROW_H * 3.);
         Some(
             div()
                 .flex()
                 .flex_col()
                 .flex_none()
                 .child(self.section_header("Agents", Some(rows.len()), None, cx))
-                .child(div().id("agent-list").max_h(px(max_h)).overflow_y_scroll().pb(px(10.)).children(items))
+                .child(div().id("agent-list").when(scrolls, |d| d.max_h(px(max_h)).overflow_y_scroll()).pb(px(10.)).children(items))
                 .into_any_element(),
         )
     }

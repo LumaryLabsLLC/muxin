@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::dialogs::{DialogEvent, MODAL_CHROME, error_line, field, footer, frame};
 use super::input::{InputEvent, TextInput};
 use super::kit::{Button, ButtonStyle, icon};
@@ -256,7 +257,7 @@ impl Render for VmDialog {
         let note = system.map(|s| {
             div().flex().items_start().gap(px(8.)).text_size(px(12.)).text_color(theme.text_muted).child(icon("info", 13., theme.info)).child(div().flex_1().min_w(px(0.)).child(s.note))
         });
-        let body_max = (f32::from(window.viewport_size().height) - MODAL_CHROME).max(220.);
+        let body_max = (points(window.viewport_size().height) - MODAL_CHROME).max(220.);
         let fields = div()
             .flex()
             .flex_col()

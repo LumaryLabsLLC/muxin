@@ -10,7 +10,7 @@ use super::root::{
     GoToMachine6, GoToMachine7, GoToMachine8, GoToMachine9, GoToSession1, GoToSession2, GoToSession3, GoToSession4, GoToSession5, GoToSession6, GoToSession7,
     GoToSession8, GoToSession9, NewSession, NextAgent, NextDesktop, NextPane, NextSession, OpenSettings, PreviousAgent, PreviousDesktop, PreviousPane, PreviousSession, RenameShown, ShowGithub,
     ShowJobs, ShowRun, ShowSchedules, ShowUsage, ShowOverview, ShowWorkspaces, ShowBoxes, SplitDown, SplitRight, SyncGitHub, QuickOpen, ToggleActivity, ToggleSidebar,
-    ZoomPane,
+    ZoomIn, ZoomOut, ZoomPane, ZoomReset,
 };
 use super::theme::Appearance;
 
@@ -70,6 +70,11 @@ pub const ALL: &[Shortcut] = &[
     shortcut!("end-session", "End the session on screen", "", EndSession),
     shortcut!("filter", "Search machines and sessions", "secondary-f", FocusFilter),
     shortcut!("sidebar", "Hide or show the sidebar", "secondary-b", ToggleSidebar),
+    // In a terminal, these change its text size instead (terminal/mod.rs), and
+    // a desktop's go to its machine: see `zoom_bindings`.
+    shortcut!("zoom-in", "Make the interface bigger", "secondary-=", ZoomIn),
+    shortcut!("zoom-out", "Make the interface smaller", "secondary--", ZoomOut),
+    shortcut!("zoom-reset", "Interface at its usual size", "secondary-0", ZoomReset),
     shortcut!("back", "Back", "secondary-[", GoBack),
     shortcut!("forward", "Forward", "secondary-]", GoForward),
 ];
@@ -303,9 +308,28 @@ fn normalize(keys: &str) -> Option<String> {
     parts.filter(|p| !p.is_empty()).map(|p| p.join(" "))
 }
 
-/// Every shortcut, bound as the user has them. Keys that don't parse are skipped.
+/// The interface's size, whose keys are other things' too.
+const ZOOM: [&str; 3] = ["zoom-in", "zoom-out", "zoom-reset"];
+
+/// The interface's size on the keys it has by default (the ones the user
+/// changed are with the rest, in `bindings`). They're bound before everything
+/// else: of two bindings that match, GPUI runs the later one, even when only
+/// that one is app-wide. So a terminal's own text size, a desktop's machine
+/// and a shortcut of the user's on the same keys all win over these.
+fn zoom_bindings(a: &Appearance) -> Vec<KeyBinding> {
+    let own = |id: &str| a.shortcuts.contains_key(id);
+    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| ZOOM.contains(&s.id) && !own(s.id)).map(|s| (s.bind)(s.default)).collect();
+    // ⌘+ as it's written on the key, too.
+    if !own("zoom-in") {
+        out.push(KeyBinding::new("secondary-+", ZoomIn, None));
+    }
+    out
+}
+
+/// Every other shortcut, bound as the user has them. Keys that don't parse are skipped.
 pub fn bindings(a: &Appearance) -> Vec<KeyBinding> {
-    let mut out: Vec<KeyBinding> = ALL.iter().filter_map(|s| normalize(&keys_in(a, s.id)).map(|k| (s.bind)(&k))).collect();
+    let first = |id: &str| ZOOM.contains(&id) && !a.shortcuts.contains_key(id);
+    let mut out: Vec<KeyBinding> = ALL.iter().filter(|s| !first(s.id)).filter_map(|s| normalize(&keys_in(a, s.id)).map(|k| (s.bind)(&k))).collect();
     let machines: [fn(&str) -> KeyBinding; 9] = [
         |k| KeyBinding::new(k, GoToMachine1, None),
         |k| KeyBinding::new(k, GoToMachine2, None),
@@ -368,7 +392,9 @@ pub fn terminal_ctrl_keys(a: &Appearance) -> Vec<String> {
 /// GPUI runs the later one. So what a view keeps from the app comes after the
 /// app's shortcuts.
 fn all_bindings(a: &Appearance) -> Vec<KeyBinding> {
-    let mut out = super::input::key_bindings();
+    let mut out = zoom_bindings(a);
+    out.extend(super::desktop::zoom_keys());
+    out.extend(super::input::key_bindings());
     out.extend(super::box_dialog::key_bindings());
     // On a Mac a terminal keeps none of them (its programs don't get ⌘), and
     // one the user put on the keys of its text size (⌘0) wins there.
@@ -492,8 +518,20 @@ mod tests {
             a.shortcuts.extend(keys.iter().map(|(id, k)| (id.to_string(), k.to_string())));
             a
         };
-        let herdr: Vec<(&str, &str)> = all_ids().map(|id| (id, PRESETS[1].keys_for(id))).collect();
+        let herdr: Vec<(&str, &str)> = all_ids().map(|id| (id, PRESETS[1].keys_for(id))).filter(|(id, k)| !is_default(id, k)).collect();
         vec![("Muxin", with(&[])), ("herdr", with(&herdr)), ("own", with(&[("jobs", "ctrl-g"), ("usage", "ctrl-shift-g"), ("rename", "ctrl-alt-g"), ("back", "ctrl-pageup")]))]
+    }
+
+    /// The keys of a terminal's text size, and of the interface's by default.
+    const SIZE: [(&str, &str, &str); 4] = [
+        ("secondary-=", "ZoomIn", "IncreaseFontSize"),
+        ("secondary-+", "ZoomIn", "IncreaseFontSize"),
+        ("secondary--", "ZoomOut", "DecreaseFontSize"),
+        ("secondary-0", "ZoomReset", "ResetFontSize"),
+    ];
+
+    fn on_text_size(k: &str) -> bool {
+        SIZE.iter().any(|(s, ..)| normalize(s).as_deref() == Some(k))
     }
 
     /// GPUI runs the later of two bindings that match, unless the earlier is
@@ -514,7 +552,7 @@ mod tests {
         }
         for (name, a) in keymaps() {
             let map = Keymap::new(all_bindings(&a));
-            for k in terminal_ctrl_keys(&a) {
+            for k in terminal_ctrl_keys(&a).into_iter().filter(|k| !on_text_size(k)) {
                 assert_eq!(runs(&map, &k, TERMINAL), None, "{name}: {k} in a terminal");
                 assert!(runs(&map, &k, WINDOW).is_some(), "{name}: {k} in the window");
             }
@@ -561,8 +599,6 @@ mod tests {
                 assert_eq!(runs(&map, &k, TERMINAL), runs(&map, &k, WINDOW), "{name}: {k} in a terminal");
             }
         }
-        // One of the user's on the text size's keys, too.
-        assert_eq!(runs(&keymap(&[("jobs", "cmd-0")]), "cmd-0", TERMINAL), Some("ShowJobs"));
     }
 
     #[test]
@@ -571,10 +607,35 @@ mod tests {
             let map = Keymap::new(all_bindings(&a));
             assert_eq!(runs(&map, "escape", TERMINAL), None, "{name}");
             assert_eq!(runs(&map, "/", TERMINAL), None, "{name}");
-            for (k, action) in [("secondary-=", "IncreaseFontSize"), ("secondary-+", "IncreaseFontSize"), ("secondary--", "DecreaseFontSize"), ("secondary-0", "ResetFontSize")] {
-                assert_eq!(runs(&map, k, TERMINAL), Some(action), "{name}: {k}");
+        }
+    }
+
+    #[test]
+    fn zoom_gives_way_to_terminals_desktops_and_the_users_own_keys() {
+        for (name, a) in keymaps() {
+            let map = Keymap::new(all_bindings(&a));
+            for (k, zoom, text) in SIZE {
+                assert_eq!(runs(&map, k, WINDOW), Some(zoom), "{name}: {k} in the window");
+                assert_eq!(runs(&map, k, FIELD), Some(zoom), "{name}: {k} in a text field");
+                assert_eq!(runs(&map, k, TERMINAL), Some(text), "{name}: {k} in a terminal");
+                assert_eq!(runs(&map, k, DESKTOP), None, "{name}: {k} goes to a desktop's machine");
+                assert_eq!(runs(&map, k, TAKEN_DESKTOP), None, "{name}: {k} goes to a desktop's machine");
             }
         }
+        // The interface's size on a key of the user's own: only that one leaves.
+        let moved = keymap(&[("zoom-in", "f9")]);
+        assert_eq!(runs(&moved, "f9", WINDOW), Some("ZoomIn"));
+        assert_eq!(runs(&moved, "secondary-=", WINDOW), None);
+        assert_eq!(runs(&moved, "secondary-+", WINDOW), None);
+        assert_eq!(runs(&moved, "secondary--", WINDOW), Some("ZoomOut"));
+        assert_eq!(runs(&moved, "secondary-=", TERMINAL), Some("IncreaseFontSize"));
+        // A shortcut of the user's on one of these keys.
+        let own = keymap(&[("jobs", "secondary-0")]);
+        assert_eq!(runs(&own, "secondary-0", WINDOW), Some("ShowJobs"));
+        // Off a Mac it's a Ctrl shortcut, which terminals and desktops keep.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(runs(&own, "secondary-0", TERMINAL), Some(if mac { "ShowJobs" } else { "ResetFontSize" }));
+        assert_eq!(runs(&own, "secondary-0", DESKTOP), mac.then_some("ShowJobs"));
     }
 
     #[test]

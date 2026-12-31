@@ -1,8 +1,9 @@
 //! Settings › General › Command line: the `muxin` command in the PATH (see
 //! crate::shell_command), so terminals and other agents can run Muxin.
 
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::{AnyElement, Context, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::SettingsPage;
 use crate::shell_command::{self, Status};
 use crate::ui::kit::{Button, ButtonStyle, card, icon, section_title};

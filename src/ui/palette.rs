@@ -2,8 +2,9 @@
 //! command. One search box for both, like an editor's; both shortcuts can be
 //! changed in Settings › Keyboard.
 
-use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::format;
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, icon};
@@ -23,6 +24,8 @@ const CONTEXT: &str = "Palette";
 /// and Windows) move through the list here. On the palette itself they'd lose.
 const FIELD: &str = "Palette > TextInput";
 const WIDTH: f32 = 640.;
+/// How far down the window it opens.
+const TOP: f32 = 72.;
 /// A row's inset from the panel, and its own padding: the search icon and the
 /// hints line up with the rows' icons.
 const ROW_INSET: f32 = 10.;
@@ -76,6 +79,9 @@ enum Command {
     CheckMachines,
     SyncGitHub,
     ToggleSidebar,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     NextDesktop,
     PreviousDesktop,
     Back,
@@ -358,6 +364,9 @@ impl Root {
                 Command::CheckMachines => this.engine.trigger_check(None),
                 Command::SyncGitHub => this.engine.trigger_sync(),
                 Command::ToggleSidebar => this.toggle_sidebar(cx),
+                Command::ZoomIn => super::theme::step_zoom(cx, true),
+                Command::ZoomOut => super::theme::step_zoom(cx, false),
+                Command::ZoomReset => super::theme::set_zoom(cx, super::zoom::DEFAULT),
                 Command::NextDesktop => window.dispatch_action(Box::new(super::root::NextDesktop), cx),
                 Command::PreviousDesktop => window.dispatch_action(Box::new(super::root::PreviousDesktop), cx),
                 Command::Back => window.dispatch_action(Box::new(super::root::GoBack), cx),
@@ -555,6 +564,9 @@ impl Root {
             item("Refresh all machines", "refresh-cw", Some("check"), Run::Do(Command::CheckMachines)),
             item("Sync GitHub", "refresh-cw", Some("sync"), Run::Do(Command::SyncGitHub)),
             item("Hide or show the sidebar", "panel-left", Some("sidebar"), Run::Do(Command::ToggleSidebar)),
+            item("Make the interface bigger (zoom in)", "plus", Some("zoom-in"), Run::Do(Command::ZoomIn)),
+            item("Make the interface smaller (zoom out)", "minus", Some("zoom-out"), Run::Do(Command::ZoomOut)),
+            item("Interface at its usual size (reset zoom)", "rotate-ccw", Some("zoom-reset"), Run::Do(Command::ZoomReset)),
             item("Next desktop", "monitor", Some("next-desktop"), Run::Do(Command::NextDesktop)),
             item("Previous desktop", "monitor", Some("previous-desktop"), Run::Do(Command::PreviousDesktop)),
             item("Back", "arrow-left", Some("back"), Run::Do(Command::Back)),
@@ -635,7 +647,7 @@ impl Root {
         window.focus(&self.run_input.read(cx).focus_handle(cx));
     }
 
-    pub(super) fn render_palette(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_palette(&self, theme: &Theme, window_height: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
         let items = self.palette_items(cx);
         let picking = p.themes.is_some();
@@ -701,6 +713,9 @@ impl Root {
             })
             .collect();
         let empty = rows.is_empty();
+        // No lower than the window's end: its search box, its line of keys and
+        // a margin fit too (the row picked with ↓ is always in view then).
+        let list_height = (window_height - TOP - 50. - 32. - 16.).clamp(100., 420.);
         // The search box's icon, the keys, and what an empty list says.
         let (glyph, hint, nothing) = if picking {
             ("palette", "↑↓ try   ↵ keep   esc put back", "No theme like that.")
@@ -742,7 +757,7 @@ impl Root {
             .child(
                 div()
                     .id("palette-items")
-                    .max_h(px(420.))
+                    .max_h(px(list_height))
                     .overflow_y_scroll()
                     .track_scroll(&p.scroll)
                     .py(px(8.))
@@ -771,7 +786,7 @@ impl Root {
                 .justify_center()
                 // At the top, as tall as what it lists.
                 .items_start()
-                .pt(px(72.))
+                .pt(px(TOP))
                 .occlude()
                 .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                 .child(panel)

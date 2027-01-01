@@ -700,7 +700,8 @@ pub struct SshHostsResponse {
     /// answering ssh (`ssh: true`, add by `host`), Macs with Remote Login
     /// off or Windows PCs with OpenSSH Server off (`ssh: false`, `mac` or
     /// `windows`: it needs turning on there first), and switches, routers,
-    /// access points and firewalls (`kind` "network" or "firewall": they can't be added).
+    /// access points and firewalls (`kind` "network" or "firewall", a guess:
+    /// Muxin needs a normal shell there, which most don't have).
     pub network: Vec<crate::fleet::discover::NetworkHost>,
 }
 
@@ -1249,7 +1250,7 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
     let asking = tokio::spawn(crate::fleet::discover::ask_around());
     // Where each alias really goes, to list a device under the user's own
     // name for it.
-    let resolved: Vec<(String, Option<String>)> = futures::future::join_all(hosts.iter().map(|h| async move { (h.clone(), ssh_hostname(h).await) })).await;
+    let resolved: Vec<(String, Option<(String, u16)>)> = futures::future::join_all(hosts.iter().map(|h| async move { (h.clone(), ssh_destination(h).await) })).await;
     let mut tailnet = Vec::new();
     if let Some(t) = crate::fleet::tailscale::status().await.filter(|t| t.running()) {
         let snap = engine.current();
@@ -1257,7 +1258,7 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
             let alias = resolved
                 .iter()
                 .find(|(a, to)| {
-                    let names: Vec<String> = std::iter::once(a.clone()).chain(to.clone()).collect();
+                    let names: Vec<String> = std::iter::once(a.clone()).chain(to.iter().map(|(name, _)| name.clone())).collect();
                     t.find(&[], &names).is_some_and(|f| f.dns_name == p.dns_name)
                 })
                 .map(|(a, _)| a.clone());
@@ -1276,29 +1277,71 @@ pub async fn ssh_hosts(engine: &Arc<Engine>) -> SshHostsResponse {
     // This computer by its addresses too: its Bonjour name can differ from its hostname.
     let my_ips: Vec<String> = crate::fleet::discover::my_addresses().iter().map(|ip| ip.to_string()).collect();
     let snap = engine.current();
-    let short = |s: &str| s.trim_end_matches('.').trim_end_matches(".local").to_ascii_lowercase();
+    let machines: Vec<Known> = snap
+        .machines
+        .iter()
+        .map(|m| Known { host: m.host.clone(), hostname: m.probe.as_ref().and_then(|p| p.hostname.clone()), lan_ip: engine.machine(&m.id).and_then(|(_, p)| lan_ip_here(&p?)) })
+        .collect();
+    let aliases: Vec<(String, u16)> = resolved.into_iter().filter_map(|(_, to)| to).collect();
+    let short = short_host;
     let found = crate::fleet::discover::with_asked(listening.await.unwrap_or_default(), asking.await.unwrap_or_default());
     let network = found
         .into_iter()
         .filter(|n| short(&n.host) != me && short(&n.name) != me && !n.addresses.iter().any(|ip| my_ips.contains(ip)))
-        .filter(|n| {
-            !snap.machines.iter().any(|m| {
-                // A machine added by its address too ("adib@192.168.1.7").
-                let host = short(m.host.rsplit('@').next().unwrap_or(&m.host));
-                host == short(&n.host) || n.addresses.contains(&host) || m.probe.as_ref().and_then(|p| p.hostname.as_deref()).is_some_and(|h| short(h) == short(&n.host) || short(h) == short(&n.name))
-            })
-        })
+        .filter(|n| !machines.iter().any(|m| m.is(n)))
         // One the user has an alias for is in `hosts` already.
-        .filter(|n| !n.ssh || !resolved.iter().filter_map(|(_, to)| to.as_ref()).any(|to| n.addresses.contains(to) || short(to) == short(&n.host)))
+        .filter(|n| !n.ssh || !aliases.iter().any(|to| alias_leads_to(to, n)))
         .filter(|n| !tailnet.iter().any(|t| t.name.eq_ignore_ascii_case(&n.name) || short(&t.dns_name).split('.').next() == Some(short(&n.host).as_str())))
         .collect();
     SshHostsResponse { hosts, tailnet, network }
 }
 
-/// The host an ssh alias really connects to (its config's HostName).
-async fn ssh_hostname(alias: &str) -> Option<String> {
+/// A name as compared on the local network: without ".local", in lowercase.
+fn short_host(s: &str) -> String {
+    s.trim_end_matches('.').trim_end_matches(".local").to_ascii_lowercase()
+}
+
+/// What tells a machine in Muxin from a new one on this network.
+struct Known {
+    host: String,
+    hostname: Option<String>,
+    lan_ip: Option<String>,
+}
+
+impl Known {
+    fn is(&self, n: &crate::fleet::discover::NetworkHost) -> bool {
+        // One added by its address too ("adib@192.168.1.7"), or by another
+        // name (its Tailscale one) and seen at this address by its last check.
+        let host = short_host(self.host.rsplit('@').next().unwrap_or(&self.host));
+        host == short_host(&n.host)
+            || n.addresses.contains(&host)
+            || self.lan_ip.as_ref().is_some_and(|ip| n.addresses.contains(ip))
+            || self.hostname.as_deref().is_some_and(|h| short_host(h) == short_host(&n.host) || short_host(h) == short_host(&n.name))
+    }
+}
+
+/// A machine's address on its network, from its last check. Not one reached
+/// through another: its network is another one, where addresses can be the same.
+fn lan_ip_here(p: &crate::probe::ProbeResult) -> Option<String> {
+    p.lan_ip.clone().filter(|_| p.route.as_ref().is_none_or(|r| r.jump.is_none()))
+}
+
+/// Whether an alias goes to this host's own ssh. On another port, it's a VM
+/// or container there.
+fn alias_leads_to((name, port): &(String, u16), n: &crate::fleet::discover::NetworkHost) -> bool {
+    *port == 22 && (n.addresses.contains(name) || short_host(name) == short_host(&n.host))
+}
+
+/// The host and port an ssh alias really connects to (its config's HostName and Port).
+async fn ssh_destination(alias: &str) -> Option<(String, u16)> {
     let out = tokio::time::timeout(Duration::from_secs(3), tokio::process::Command::new("ssh").args(["-G", alias]).output()).await.ok()?.ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_string())).filter(|h| !h.is_empty())
+    destination(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The same, from what `ssh -G` prints.
+fn destination(config: &str) -> Option<(String, u16)> {
+    let value = |key: &str| config.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')).map(str::trim).filter(|v| !v.is_empty());
+    Some((value("hostname")?.to_string(), value("port").and_then(|p| p.parse().ok()).unwrap_or(22)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2507,6 +2550,42 @@ pub fn workspace_allow(engine: &Arc<Engine>, req: WorkspaceAllowRequest, surface
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on_network(name: &str, ip: &str) -> crate::fleet::discover::NetworkHost {
+        crate::fleet::discover::NetworkHost { name: name.into(), host: name.into(), addresses: vec![ip.into()], ssh: true, mac: false, windows: false, kind: None, make: None }
+    }
+
+    #[test]
+    fn a_machine_in_muxin_isnt_found_again_by_its_address() {
+        let found = on_network("192.168.1.7", "192.168.1.7");
+        let known = |host: &str, hostname: Option<&str>, lan_ip: Option<&str>| Known { host: host.into(), hostname: hostname.map(Into::into), lan_ip: lan_ip.map(Into::into) };
+        // Added by its Tailscale name: only its last check has this address.
+        assert!(known("box.tail0000.ts.net", Some("box"), Some("192.168.1.7")).is(&found));
+        assert!(!known("box.tail0000.ts.net", Some("box"), Some("192.168.1.8")).is(&found));
+        assert!(!known("box.tail0000.ts.net", Some("box"), None).is(&found));
+        assert!(known("adib@192.168.1.7", None, None).is(&found));
+        assert!(known("box.local", None, None).is(&on_network("Box.local", "192.168.1.7")));
+    }
+
+    #[test]
+    fn an_address_behind_a_jump_host_is_another_networks() {
+        use crate::probe::{ProbeResult, SshRoute};
+        let at = |jump: Option<&str>| ProbeResult { lan_ip: Some("192.168.1.7".into()), route: Some(SshRoute { jump: jump.map(Into::into), ..Default::default() }), ..Default::default() };
+        assert_eq!(lan_ip_here(&at(None)).as_deref(), Some("192.168.1.7"));
+        assert_eq!(lan_ip_here(&at(Some("bastion"))), None);
+    }
+
+    #[test]
+    fn an_alias_hides_a_host_only_on_sshs_port() {
+        let host = on_network("nas.local", "192.168.1.7");
+        let to = |config: &str| destination(config).unwrap();
+        assert!(alias_leads_to(&to("user me\nhostname 192.168.1.7\nport 22\n"), &host));
+        assert!(alias_leads_to(&to("hostname NAS.local\nport 22\n"), &host));
+        // A VM's ssh, forwarded from its host.
+        assert!(!alias_leads_to(&to("hostname 192.168.1.7\nport 2222\n"), &host));
+        assert!(!alias_leads_to(&to("hostname 192.168.1.8\nport 22\n"), &host));
+        assert_eq!(destination("user me\n"), None);
+    }
 
     #[test]
     fn usage_has_each_day_and_the_busiest_folders() {

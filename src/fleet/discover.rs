@@ -5,7 +5,7 @@
 //! routers and firewalls.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 /// The PowerShell that turns on a Windows PC's OpenSSH Server, now and at
 /// every start (installing it leaves the service off), and lets it in from
@@ -32,14 +33,14 @@ pub struct NetworkHost {
     pub host: String,
     /// Its addresses on this network.
     pub addresses: Vec<String>,
-    /// Answers ssh: it can be added as it is, unless it's network equipment
-    /// (see `kind`).
+    /// Answers ssh: it can be added as it is. Network equipment (see `kind`)
+    /// rarely has the shell Muxin needs.
     pub ssh: bool,
     /// A Mac (Remote Login is how its ssh is turned on).
     pub mac: bool,
     /// A Windows PC (OpenSSH Server is how its ssh is turned on).
     pub windows: bool,
-    /// What else it is, when it shows.
+    /// What else it looks like, when something shows: a guess.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<Kind>,
     /// Who makes it, for network equipment ("Cisco", "Fortinet").
@@ -58,8 +59,8 @@ pub enum Kind {
 
 impl NetworkHost {
     /// A switch, router, access point or firewall, as people say it ("Cisco
-    /// network device"). It has a command line of its own and no shell, so Muxin
-    /// can't check it or run its agent there.
+    /// network device"). Most have a command line of their own and no shell for
+    /// Muxin to use. It's a guess, so it never keeps one from being added.
     pub fn equipment(&self) -> Option<String> {
         let what = match self.kind? {
             Kind::Linux => return None,
@@ -71,7 +72,8 @@ impl NetworkHost {
 }
 
 /// What an ssh greeting gives away. Many say nothing of the system (Fedora's,
-/// a Mac's, most firewalls'): None.
+/// a Mac's, most firewalls'): None. Nor does Dropbear's: access points have
+/// it, and so do small Linux computers.
 fn from_greeting(greeting: &str) -> Option<(Kind, Option<&'static str>)> {
     let g = greeting.to_ascii_lowercase();
     let known = [
@@ -85,15 +87,13 @@ fn from_greeting(greeting: &str) -> Option<(Kind, Option<&'static str>)> {
         ("ubuntu", Kind::Linux, None),
         ("debian", Kind::Linux, None),
         ("raspbian", Kind::Linux, None),
-        // The small ssh server of UniFi and OpenWrt equipment. (A computer
-        // that has it can still be added by typing its host.)
-        ("dropbear", Kind::Network, None),
     ];
     known.into_iter().find(|(word, ..)| g.contains(word)).map(|(_, kind, make)| (kind, make))
 }
 
 /// What the certificate of a device's own web page gives away: firewalls make
-/// one for themselves, with their maker's name in it.
+/// one for themselves, with their maker's name in it. Only whom it's for
+/// counts: a server's can come from a firewall's certificate authority.
 fn from_certificate(der: &[u8]) -> Option<(Kind, Option<&'static str>)> {
     let known: [(&[u8], Kind, &str); 10] = [
         (b"Fortinet", Kind::Firewall, "Fortinet"),
@@ -104,10 +104,40 @@ fn from_certificate(der: &[u8]) -> Option<(Kind, Option<&'static str>)> {
         (b"WatchGuard", Kind::Firewall, "WatchGuard"),
         (b"Stormshield", Kind::Firewall, "Stormshield"),
         (b"Sophos", Kind::Firewall, "Sophos"),
-        (b"unifi.local", Kind::Firewall, "UniFi"),
+        // Every UniFi console's, gateway or not.
+        (b"unifi.local", Kind::Network, "UniFi"),
         (b"IOS-Self-Signed-Certificate", Kind::Network, "Cisco"),
     ];
-    known.into_iter().find(|(word, ..)| der.windows(word.len()).any(|w| w == *word)).map(|(_, kind, make)| (kind, Some(make)))
+    let subject = subject(der)?;
+    known.into_iter().find(|(word, ..)| subject.windows(word.len()).any(|w| w == *word)).map(|(_, kind, make)| (kind, Some(make)))
+}
+
+/// The subject of a certificate, still encoded.
+fn subject(der: &[u8]) -> Option<&[u8]> {
+    /// The first DER element: its tag, its content, and what follows it.
+    fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = der.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        let (len, rest) = if first < 0x80 {
+            (usize::from(first), rest)
+        } else {
+            let (bytes, rest) = rest.split_at_checked(usize::from(first & 0x7f)).filter(|(b, _)| (1..=4).contains(&b.len()))?;
+            (bytes.iter().fold(0, |n, b| n << 8 | usize::from(*b)), rest)
+        };
+        let (content, rest) = rest.split_at_checked(len)?;
+        Some((tag, content, rest))
+    }
+    let (_, certificate, _) = element(der)?;
+    let (_, mut at, _) = element(certificate)?;
+    // The version is left out of the oldest ones.
+    if at.first() == Some(&0xa0) {
+        at = element(at)?.2;
+    }
+    // Serial number, signature algorithm, issuer, validity.
+    for _ in 0..4 {
+        at = element(at)?.2;
+    }
+    element(at).map(|(_, subject, _)| subject)
 }
 
 /// Apple devices that aren't computers. HomePods and Apple TVs say their
@@ -173,20 +203,25 @@ pub fn browse(listen: Duration) -> Vec<NetworkHost> {
     hosts
 }
 
-/// Ready to add first, then what needs its ssh turned on, then network
-/// equipment; each by name.
+/// Ready to add first (those known to be computers before the others), then
+/// what needs its ssh turned on, then network equipment; each by name.
 fn sort(hosts: &mut [NetworkHost]) {
-    let rank = |h: &NetworkHost| (h.equipment().is_some(), !h.ssh);
+    let rank = |h: &NetworkHost| (h.equipment().is_some(), !h.ssh, h.kind.is_none() && !h.mac && !h.windows);
     hosts.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
 }
 
 /// What Bonjour found, with what it couldn't: a computer it already lists by
-/// one of its addresses keeps its name there, and gains what it turned out to be.
+/// one of its addresses keeps its name there, and gains what it turned out to
+/// be. One that answered ssh has it on, whatever Bonjour says.
 pub fn with_asked(mut found: Vec<NetworkHost>, asked: Vec<NetworkHost>) -> Vec<NetworkHost> {
     for host in asked {
         match found.iter_mut().find(|n| n.addresses.iter().any(|a| host.addresses.contains(a))) {
-            Some(n) if !n.mac && n.kind.is_none() => (n.kind, n.make) = (host.kind, host.make),
-            Some(_) => {}
+            Some(n) => {
+                n.ssh |= host.ssh;
+                if !n.mac && n.kind.is_none() {
+                    (n.kind, n.make) = (host.kind, host.make);
+                }
+            }
             None => found.push(host),
         }
     }
@@ -210,7 +245,7 @@ const ANSWER: Duration = Duration::from_millis(600);
 /// else by its address. Nobody signs in anywhere.
 pub async fn ask_around() -> Vec<NetworkHost> {
     let Some(me) = this_address() else { return Vec::new() };
-    let spare = Arc::new(tokio::sync::Semaphore::new(sockets_to_spare()));
+    let spare = Arc::new(Semaphore::new(sockets_to_spare()));
     let mine = my_addresses();
     let [a, b, c, _] = me.octets();
     let around = (1..=254).map(|d| Ipv4Addr::new(a, b, c, d)).filter(|ip| *ip != me && !mine.contains(ip));
@@ -229,23 +264,20 @@ pub async fn ask_around() -> Vec<NetworkHost> {
         // Beside another ssh, it's a Linux machine's xrdp.
         (greeting.is_some() || (rdp && ssh.is_none())).then_some((ip, greeting, rdp))
     });
-    futures::future::join_all(hosts.map(|(ip, greeting, rdp)| describe(ip, greeting, rdp))).await
+    futures::future::join_all(hosts.map(|(ip, greeting, rdp)| describe(ip, greeting, rdp, &spare))).await
 }
 
 /// Something that answered (over ssh with this greeting), with its name, what
 /// it is and what to add it by.
-async fn describe(ip: Ipv4Addr, greeting: Option<String>, rdp: bool) -> NetworkHost {
-    async fn blocking<T: Send + 'static>(ip: Ipv4Addr, f: fn(Ipv4Addr) -> Option<T>) -> Option<T> {
-        tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || f(ip))).await.ok().and_then(Result::ok).flatten()
-    }
+async fn describe(ip: Ipv4Addr, greeting: Option<String>, rdp: bool, spare: &Arc<Semaphore>) -> NetworkHost {
     let windows = greeting.as_deref().is_none_or(|g| g.to_ascii_lowercase().contains("windows"));
     let told = greeting.as_deref().filter(|_| !windows).and_then(from_greeting);
     let (cert, reverse, web) = tokio::join!(
-        async { if windows && rdp { blocking(ip, rdp_name).await } else { None } },
-        blocking(ip, reverse_name),
+        async { if windows && rdp { look_up(spare, move || rdp_name(ip)).await } else { None } },
+        look_up(spare, move || reverse_name(ip)),
         // A greeting that says nothing, or Linux: a firewall's web page says
         // more (a UniFi gateway greets as the Debian it runs).
-        async { if !windows && told.is_none_or(|(kind, _)| kind == Kind::Linux) { blocking(ip, web_certificate).await } else { None } },
+        async { if !windows && told.is_none_or(|(kind, _)| kind == Kind::Linux) { look_up(spare, move || web_certificate(ip)).await } else { None } },
     );
     let (kind, make) = web.as_deref().and_then(from_certificate).or(told).unzip();
     let name = cert.as_deref().or(reverse.as_deref()).and_then(|n| n.split('.').next()).filter(|n| !n.is_empty()).map(str::to_string);
@@ -258,7 +290,7 @@ async fn describe(ip: Ipv4Addr, greeting: Option<String>, rdp: bool) -> NetworkH
         names.reverse();
     }
     for candidate in names {
-        if leads_to(&candidate, ip).await {
+        if leads_to(&candidate, ip, spare).await {
             host = candidate;
             break;
         }
@@ -266,11 +298,20 @@ async fn describe(ip: Ipv4Addr, greeting: Option<String>, rdp: bool) -> NetworkH
     NetworkHost { name: name.unwrap_or_else(|| ip.to_string()), host, addresses: vec![ip.to_string()], ssh: greeting.is_some(), mac: false, windows, kind, make: make.flatten() }
 }
 
-async fn leads_to(name: &str, ip: Ipv4Addr) -> bool {
-    match tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((name, SSH))).await {
-        Ok(Ok(mut addresses)) => addresses.any(|a| a.ip() == IpAddr::V4(ip)),
-        _ => false,
-    }
+/// Runs something that blocks and opens a file, in its turn. One given up on
+/// keeps its turn until it ends: its file is still open.
+async fn look_up<T: Send + 'static>(spare: &Arc<Semaphore>, f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    let turn = spare.clone().acquire_owned().await.ok()?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        f()
+    });
+    tokio::time::timeout(Duration::from_secs(3), work).await.ok()?.ok()?
+}
+
+async fn leads_to(name: &str, ip: Ipv4Addr, spare: &Arc<Semaphore>) -> bool {
+    let name = name.to_string();
+    look_up(spare, move || (name.as_str(), SSH).to_socket_addrs().ok()).await.is_some_and(|mut found| found.any(|a| a.ip() == IpAddr::V4(ip)))
 }
 
 /// This computer's address on the network it reaches others through (the
@@ -311,7 +352,12 @@ pub fn my_addresses() -> Vec<Ipv4Addr> {
 
 #[cfg(not(unix))]
 pub fn my_addresses() -> Vec<Ipv4Addr> {
-    this_address().into_iter().collect()
+    // Windows answers an empty name with all of this computer's addresses.
+    let all = ("", 0).to_socket_addrs().into_iter().flatten().filter_map(|a| match a.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    });
+    this_address().into_iter().chain(all).collect()
 }
 
 /// Whether an address is a local network's (Wi-Fi, Ethernet), not a VPN
@@ -368,25 +414,26 @@ fn sockets_to_spare() -> usize {
     256
 }
 
-async fn connect(ip: Ipv4Addr, port: u16) -> Option<tokio::net::TcpStream> {
-    tokio::time::timeout(ANSWER, tokio::net::TcpStream::connect((ip, port))).await.ok()?.ok()
+/// Connects, or fails: a refusal at once, silence after `ANSWER`.
+async fn connect(ip: Ipv4Addr, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    tokio::time::timeout(ANSWER, tokio::net::TcpStream::connect((ip, port))).await?
 }
 
-async fn answers(ip: Ipv4Addr, port: u16, spare: &tokio::sync::Semaphore) -> bool {
+async fn answers(ip: Ipv4Addr, port: u16, spare: &Semaphore) -> bool {
     let Ok(_turn) = spare.acquire().await else { return false };
-    connect(ip, port).await.is_some()
+    connect(ip, port).await.is_ok()
 }
 
 /// What answers on ssh's port: its greeting ("SSH-2.0-OpenSSH_for_Windows_9.5"),
 /// or "" from something that doesn't greet like ssh. None: nothing answers.
-async fn ssh_greeting(ip: Ipv4Addr, spare: &tokio::sync::Semaphore) -> Option<String> {
+async fn ssh_greeting(ip: Ipv4Addr, spare: &Semaphore) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _turn = spare.acquire().await.ok()?;
-    // Asked twice: the first time, something that hasn't been heard from in a
-    // while can take too long to be found on the network.
+    // Silence is asked again: the first time, something that hasn't been heard
+    // from in a while can take too long to be found on the network.
     let mut stream = match connect(ip, SSH).await {
-        Some(stream) => stream,
-        None => connect(ip, SSH).await?,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => connect(ip, SSH).await.ok()?,
+        other => other.ok()?,
     };
     let mut greeting = Vec::new();
     let read = async {
@@ -593,18 +640,72 @@ mod tests {
         assert_eq!(from_greeting("SSH-1.99-Cisco-1.25"), cisco);
         assert_eq!(from_greeting("SSH-2.0-ROSSSH"), Some((Kind::Network, Some("MikroTik"))));
         assert_eq!(from_greeting("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"), Some((Kind::Linux, None)));
-        assert_eq!(from_greeting("SSH-2.0-dropbear_2025.89"), Some((Kind::Network, None)));
-        // Fedora, a Mac, FreeBSD's firewalls: it could be any.
+        // Fedora, a Mac, FreeBSD's firewalls: it could be any. An access
+        // point or a small Linux computer, too.
+        assert_eq!(from_greeting("SSH-2.0-dropbear_2025.89"), None);
         assert_eq!(from_greeting("SSH-2.0-OpenSSH_9.9"), None);
     }
 
     #[test]
     fn firewalls_show_by_their_web_certificate() {
-        assert_eq!(from_certificate(b"\x0c\x08Fortinet\x31"), Some((Kind::Firewall, Some("Fortinet"))));
-        assert_eq!(from_certificate(b"pfSense webConfigurator Self-Signed Certificate"), Some((Kind::Firewall, Some("pfSense"))));
-        assert_eq!(from_certificate(b"\x0c\x0bunifi.local"), Some((Kind::Firewall, Some("UniFi"))));
-        assert_eq!(from_certificate(b"nas.example.com"), None);
+        let own = |name: &str| from_certificate(&made_certificate(name, name));
+        assert_eq!(own("Fortinet"), Some((Kind::Firewall, Some("Fortinet"))));
+        assert_eq!(own("pfSense webConfigurator Self-Signed Certificate"), Some((Kind::Firewall, Some("pfSense"))));
+        // Cloud Keys and other consoles use it too, not only gateways.
+        assert_eq!(own("unifi.local"), Some((Kind::Network, Some("UniFi"))));
+        assert_eq!(own("nas.example.com"), None);
         assert_eq!(from_certificate(b""), None);
+        assert_eq!(from_certificate(b"\x30\x84\xff\xff\xff\xffpfSense"), None);
+    }
+
+    #[test]
+    fn a_servers_certificate_from_a_firewalls_authority_is_a_servers() {
+        for authority in ["OPNsense CA", "pfSense internal CA", "Fortinet"] {
+            assert_eq!(from_certificate(&made_certificate(authority, "nas.home.arpa")), None, "{authority}");
+        }
+        assert_eq!(from_certificate(&made_certificate("Home CA", "OPNsense.localdomain")), Some((Kind::Firewall, Some("OPNsense"))));
+    }
+
+    /// The start of an X.509 certificate, up to its public key, which isn't read.
+    fn made_certificate(issuer: &str, subject: &str) -> Vec<u8> {
+        fn element(tag: u8, content: &[u8]) -> Vec<u8> {
+            // Lengths in two bytes, as in real ones.
+            [&[tag, 0x82, (content.len() >> 8) as u8, content.len() as u8][..], content].concat()
+        }
+        let name = |cn: &str| element(0x30, &element(0x31, &element(0x30, &[&[0x06, 0x03, 0x55, 0x04, 0x03][..], &element(0x0c, cn.as_bytes())].concat())));
+        let parts = [element(0xa0, &[0x02, 0x01, 0x02]), element(0x02, &[1]), element(0x30, &[]), name(issuer), element(0x30, &[]), name(subject), element(0x30, &[])];
+        element(0x30, &element(0x30, &parts.concat()))
+    }
+
+    #[test]
+    fn a_mac_that_answered_ssh_has_it_on() {
+        let mac = NetworkHost { mac: true, ..host("Studio", "192.168.1.6", false) };
+        let all = with_asked(vec![mac], vec![host("192.168.1.6", "192.168.1.6", true)]);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].ssh && all[0].mac);
+        assert_eq!(all[0].name, "Studio");
+    }
+
+    /// More lookups than turns: they wait, and one given up on keeps its own.
+    #[tokio::test]
+    async fn lookups_take_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (spare, now, most) = (Arc::new(Semaphore::new(2)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let all = futures::future::join_all((0..10).map(|i| {
+            let (now, most, spare) = (now.clone(), most.clone(), spare.clone());
+            async move {
+                look_up(&spare, move || {
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    Some(i)
+                })
+                .await
+            }
+        }))
+        .await;
+        assert_eq!(all.into_iter().flatten().sum::<i32>(), 45);
+        assert!(most.load(Ordering::SeqCst) <= 2);
     }
 
     #[test]

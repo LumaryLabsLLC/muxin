@@ -110,10 +110,13 @@ pub struct AddMachineDialog {
     /// Computers on this network that aren't in Muxin yet; still looking while None.
     network: Option<Vec<crate::fleet::discover::NetworkHost>>,
     /// What to do before a picked machine can be added (a Mac with Remote
-    /// Login off, a Windows PC with OpenSSH off) or instead of adding it (a
-    /// switch, a firewall), and a command for it to copy.
+    /// Login off, a Windows PC with OpenSSH off) or if it can't be (a switch,
+    /// a firewall), and a command for it to copy.
     note: Option<String>,
     note_copy: Option<String>,
+    /// "Show more" was clicked: every alias, everything on this network.
+    all_hosts: bool,
+    all_network: bool,
     /// A share link pasted where a machine goes: joined instead.
     share_link: Option<String>,
     /// Connect to it directly once it answers (starts as the setting says).
@@ -164,7 +167,7 @@ impl AddMachineDialog {
         let direct = engine.settings().connect_directly;
         #[cfg(feature = "recipes")]
         let recipe = super::saved_recipes::RecipePick::new(&engine);
-        AddMachineDialog { engine, name, host, hosts, tailnet: Vec::new(), network: None, note: None, note_copy: None, share_link: None, direct, error: None, _subscriptions: subs,
+        AddMachineDialog { engine, name, host, hosts, tailnet: Vec::new(), network: None, note: None, note_copy: None, all_hosts: false, all_network: false, share_link: None, direct, error: None, _subscriptions: subs,
             #[cfg(feature = "recipes")]
             recipe,
         }
@@ -216,11 +219,25 @@ impl Render for AddMachineDialog {
         ];
         // A tailnet computer shows once, below, under the user's alias for it.
         let on_tailnet: Vec<&str> = self.tailnet.iter().map(|t| t.host.as_str()).collect();
-        for (i, h) in self.hosts.iter().filter(|h| !on_tailnet.contains(&h.as_str())).take(12).enumerate() {
+        let hosts: Vec<&String> = self.hosts.iter().filter(|h| !on_tailnet.contains(&h.as_str())).collect();
+        let shown = how_many(hosts.len(), HOSTS_SHOWN, self.all_hosts);
+        for (i, h) in hosts.iter().take(shown).enumerate() {
+            let h = *h;
             let host = h.clone();
             suggestions.push(
                 suggestion(&theme, SharedString::from(format!("sugg-{i}")), h.clone(), "terminal")
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(host.clone(), host.clone(), cx)))
+                    .into_any_element(),
+            );
+        }
+        if hosts.len() > shown {
+            suggestions.push(
+                Button::new("sugg-more", format!("Show {} more", hosts.len() - shown))
+                    .style(ButtonStyle::Ghost)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.all_hosts = true;
+                        cx.notify();
+                    }))
                     .into_any_element(),
             );
         }
@@ -270,12 +287,14 @@ impl Render for AddMachineDialog {
         .child({
             // What's on this network: ready to add, or a Mac that needs Remote
             // Login, or a Windows PC that needs OpenSSH Server, or network
-            // equipment, which Muxin can only point to.
-            let chips: Vec<AnyElement> = self
+            // equipment, which may have no shell for Muxin.
+            let found = self.network.as_ref().map_or(0, Vec::len);
+            let shown = how_many(found, NETWORK_SHOWN, self.all_network);
+            let mut chips: Vec<AnyElement> = self
                 .network
                 .iter()
                 .flatten()
-                .take(32)
+                .take(shown)
                 .enumerate()
                 .map(|(i, n)| {
                     let (host, name, ssh, windows) = (n.host.clone(), n.name.clone(), n.ssh, n.windows);
@@ -289,14 +308,11 @@ impl Render for AddMachineDialog {
                     suggestion(&theme, SharedString::from(format!("sugg-net-{i}")), label, glyph)
                         .when(!ssh || equipment.is_some(), |d| d.text_color(theme.text_placeholder))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(what) = &equipment {
-                                this.note = Some(format!("{name} looks like a {what}. Muxin can't run on those. Reach it from a terminal, with your user name there:"));
-                                this.note_copy = Some(format!("ssh {host}"));
-                                cx.notify();
-                                return;
-                            }
                             this.pick(host.clone(), name.clone(), cx);
-                            if !ssh && windows {
+                            if let Some(what) = equipment.as_ref().filter(|_| ssh) {
+                                this.note = Some(format!("{name} looks like a {what}. Muxin needs a normal shell there, which most don't have. Without one, use ssh from a terminal:"));
+                                this.note_copy = Some(format!("ssh {host}"));
+                            } else if !ssh && windows {
                                 this.note = Some(format!("Turn on OpenSSH Server on {name} and let it in from this network: run this in PowerShell as administrator there."));
                                 this.note_copy = Some(crate::fleet::discover::OPENSSH_ON.to_string());
                             } else if !ssh {
@@ -307,6 +323,17 @@ impl Render for AddMachineDialog {
                         .into_any_element()
                 })
                 .collect();
+            if found > shown {
+                chips.push(
+                    Button::new("sugg-net-more", format!("Show {} more", found - shown))
+                        .style(ButtonStyle::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.all_network = true;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
             let body = match &self.network {
                 None => div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(theme.text_placeholder).child(kit::spinner("net-spin", 11., theme.text_placeholder)).child("Looking on this network…").into_any_element(),
                 Some(n) if n.is_empty() => div().text_size(px(11.5)).text_color(theme.text_placeholder).child("Nothing else found. Linux machines show up once ssh is on, Macs once Remote Login is, Windows PCs once OpenSSH Server is.").into_any_element(),
@@ -380,6 +407,15 @@ impl Render for AddMachineDialog {
             Button::new("am-add", "Add machine").style(ButtonStyle::Primary).key_hint("↵").on_click(cx.listener(|this, _, _, cx| this.submit(cx))).into_any_element(),
         ]))
     }
+}
+
+/// How many aliases, and things on this network, show before "Show more".
+const HOSTS_SHOWN: usize = 12;
+const NETWORK_SHOWN: usize = 6;
+
+/// How many of `all` to show: the first few, unless only one more would hide.
+fn how_many(all: usize, few: usize, more: bool) -> usize {
+    if more || all <= few + 1 { all } else { few }
 }
 
 fn suggestion(theme: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, icon_name: &'static str) -> gpui::Stateful<gpui::Div> {

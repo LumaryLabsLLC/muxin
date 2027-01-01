@@ -306,6 +306,18 @@ fn speaks_for(before: Option<&Value>, pid: Option<u32>, alive: impl Fn(u32) -> b
     }
 }
 
+/// Whether the conversation a hook names has a message by now. An agent saves
+/// it only then: one without can't be continued after a restart.
+fn has_messages(input: &Value) -> bool {
+    match input["hook_event_name"].as_str() {
+        Some("SessionStart") => matches!(input["source"].as_str(), Some("resume" | "compact")),
+        // Signing in, say, can come before the first one.
+        Some("Notification") => input["notification_type"].as_str() == Some("permission_prompt"),
+        Some("SessionEnd" | "Interrupt") => false,
+        _ => true,
+    }
+}
+
 /// The report a hook makes of `input`, given the session's last one; `None`
 /// when it changes nothing.
 fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32>, at: i64, alive: impl Fn(u32) -> bool) -> Option<Value> {
@@ -313,10 +325,14 @@ fn from_hook(agent: &str, input: &Value, before: Option<&Value>, pid: Option<u32
     if !speaks_for(before, pid, alive, |b| agent == "claude" && crate::continued::took_over(b, input)) {
         return None;
     }
-    let conversation = input["session_id"].as_str().filter(|c| !c.is_empty() && c.len() <= 200).map(str::to_string).or_else(|| before.and_then(|b| b["conversation"].as_str().map(str::to_string)));
+    // An empty conversation doesn't replace this agent's last one (an escape code's report names no agent).
+    let id = input["session_id"].as_str().filter(|c| !c.is_empty() && c.len() <= 200);
+    let kept = before.filter(|b| b["agent"].as_str().is_none_or(|a| a.is_empty() || a == agent)).and_then(|b| b["conversation"].as_str());
+    let conversation = id.filter(|_| has_messages(input)).or(kept);
     // Where its transcript is (Claude Code's hooks say): to follow the conversation later (continued.rs).
-    let same = |b: &&Value| b["conversation"].as_str() == conversation.as_deref();
-    let transcript = input["transcript_path"].as_str().filter(|p| !p.is_empty() && p.len() <= 4096).map(str::to_string).or_else(|| before.filter(same).and_then(|b| b["transcript"].as_str().map(str::to_string)));
+    // The hook's is only for the conversation the hook names.
+    let same = |b: &&Value| b["conversation"].as_str() == conversation;
+    let transcript = input["transcript_path"].as_str().filter(|p| !p.is_empty() && p.len() <= 4096 && id.is_some() && id == conversation).map(str::to_string).or_else(|| before.filter(same).and_then(|b| b["transcript"].as_str().map(str::to_string)));
     let state = state.map(str::to_string).or_else(|| before.and_then(|b| b["state"].as_str().map(str::to_string)));
     let mut report = json!({
         "state": state,
@@ -660,14 +676,75 @@ mod tests {
     #[test]
     fn the_conversation_is_kept_and_compaction_keeps_the_state() {
         let start = from_hook("claude", &json!({ "session_id": "conv-9", "hook_event_name": "SessionStart", "source": "startup" }), None, Some(10), 100, |_| true).unwrap();
-        assert_eq!((start["conversation"].as_str(), start["agent"].as_str(), start["pid"].as_u64()), (Some("conv-9"), Some("claude"), Some(10)));
-        let working = from_hook("claude", &json!({ "hook_event_name": "UserPromptSubmit" }), Some(&start), Some(10), 101, |_| true).unwrap();
+        // No message yet: nothing to continue.
+        assert_eq!((start["conversation"].as_str(), start["agent"].as_str(), start["pid"].as_u64()), (None, Some("claude"), Some(10)));
+        let working = from_hook("claude", &json!({ "session_id": "conv-9", "hook_event_name": "UserPromptSubmit" }), Some(&start), Some(10), 101, |_| true).unwrap();
         assert_eq!((working["state"].as_str(), working["conversation"].as_str()), (Some("working"), Some("conv-9")));
+        // An event without an id keeps the last one.
+        let done = from_hook("claude", &json!({ "hook_event_name": "Stop" }), Some(&working), Some(10), 102, |_| true).unwrap();
+        assert_eq!((done["state"].as_str(), done["conversation"].as_str()), (Some("done"), Some("conv-9")));
         let compact = from_hook("claude", &json!({ "session_id": "conv-9", "hook_event_name": "SessionStart", "source": "compact" }), Some(&working), Some(10), 102, |_| true);
         // Nothing new: the file isn't touched.
         assert!(compact.is_none_or(|c| c["state"] == "working"));
         // Another tool call while working changes nothing either.
         assert!(from_hook("claude", &hook("PostToolUse"), Some(&json!({ "state": "working", "conversation": "conv-1", "pid": 10, "source": "hook" })), Some(10), 103, |_| true).is_none());
+    }
+
+    #[test]
+    fn an_empty_conversation_doesnt_replace_the_one_to_continue() {
+        for agent in ["claude", "codex", "copilot", "qwen", "kimi"] {
+            let hook = |event: &str, source: &str, id: &str, before: &Value| from_hook(agent, &json!({ "session_id": id, "hook_event_name": event, "source": source }), Some(before), Some(10), 100, |_| true).unwrap();
+            let kept = |r: &Value| r["conversation"].as_str().unwrap_or("").to_string();
+            let old = json!({ "state": null, "source": "hook", "agent": agent, "conversation": "old" });
+            for source in ["startup", "clear"] {
+                let started = hook("SessionStart", source, "new", &old);
+                assert_eq!(kept(&started), "old", "{agent} {source}");
+                // Quit without a message.
+                assert_eq!(kept(&hook("SessionEnd", "", "new", &started)), "old", "{agent} {source}");
+                // The first message.
+                let asked = hook("UserPromptSubmit", "", "new", &started);
+                assert_eq!(kept(&asked), "new", "{agent} {source}");
+                assert_eq!(kept(&hook("SessionEnd", "", "new", &asked)), "new", "{agent} {source}");
+            }
+            // These have messages already.
+            for source in ["resume", "compact"] {
+                assert_eq!(kept(&hook("SessionStart", source, "other", &old)), "other", "{agent} {source}");
+            }
+            // Signing in comes before any message.
+            let notice = json!({ "session_id": "new", "hook_event_name": "Notification", "notification_type": "auth_required" });
+            assert_eq!(kept(&from_hook(agent, &notice, Some(&old), Some(10), 100, |_| true).unwrap()), "old", "{agent}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_stays_with_its_conversation() {
+        let hook = |event: &str, id: &str, before: &Value| from_hook("claude", &json!({ "session_id": id, "hook_event_name": event, "source": "startup", "transcript_path": format!("/p/{id}.jsonl") }), Some(before), Some(10), 100, |_| true).unwrap();
+        let kept = |r: &Value| (r["conversation"].as_str().unwrap_or("").to_string(), r["transcript"].as_str().unwrap_or("").to_string());
+        let pair = |id: &str, path: &str| (id.to_string(), path.to_string());
+        let old = json!({ "state": null, "source": "hook", "agent": "claude", "conversation": "old", "transcript": "/p/old.jsonl" });
+        // An empty conversation changes neither.
+        let started = hook("SessionStart", "new", &old);
+        assert_eq!(kept(&started), pair("old", "/p/old.jsonl"));
+        assert_eq!(kept(&hook("SessionEnd", "new", &started)), pair("old", "/p/old.jsonl"));
+        // Its first message changes both.
+        assert_eq!(kept(&hook("UserPromptSubmit", "new", &started)), pair("new", "/p/new.jsonl"));
+        // An older report has no transcript: not the new one's.
+        let older = json!({ "state": null, "source": "hook", "agent": "claude", "conversation": "old" });
+        assert_eq!(kept(&hook("SessionStart", "new", &older)), pair("old", ""));
+        // Nothing to continue yet: no transcript either.
+        assert_eq!(kept(&hook("SessionStart", "new", &json!({ "source": "hook", "agent": "claude" }))), pair("", ""));
+    }
+
+    #[test]
+    fn another_agents_conversation_isnt_kept() {
+        let start = json!({ "session_id": "new", "hook_event_name": "SessionStart", "source": "startup" });
+        // A shell that ran Claude Code, and now Codex.
+        let claudes = json!({ "state": "idle", "source": "hook", "agent": "claude", "conversation": "old", "pid": 10 });
+        let started = from_hook("codex", &start, Some(&claudes), Some(20), 100, |_| false).unwrap();
+        assert_eq!((started["agent"].as_str(), started["conversation"].as_str()), (Some("codex"), None));
+        // An escape code's report names no agent.
+        let escaped = json!({ "state": "done", "source": "escape", "conversation": "old" });
+        assert_eq!(from_hook("codex", &start, Some(&escaped), Some(20), 100, |_| true).unwrap()["conversation"], "old");
     }
 
     #[test]
@@ -701,6 +778,10 @@ mod tests {
         // Until the old transcript says it went on there, it isn't the session's (as before).
         assert!(from_hook("claude", &input("new-2", "SessionStart"), Some(&window), Some(20), 101, |_| true).is_none());
         write("old-1", &[json!({ "type": "user", "message": { "content": "hi" } }), json!({ "type": "continued-in", "continuedInSessionId": "new-2" })]);
+        // It speaks from its start; its id and transcript follow together, with its first message.
+        let started = from_hook("claude", &input("new-2", "SessionStart"), Some(&window), Some(20), 101, |_| true).unwrap();
+        assert_eq!((started["conversation"].as_str(), started["transcript"].as_str(), started["pid"].as_u64()), (Some("old-1"), Some(path("old-1").as_str()), Some(20)));
+        assert_eq!(from_hook("claude", &input("new-2", "UserPromptSubmit"), Some(&started), Some(20), 102, |_| true).unwrap()["conversation"], "new-2");
         let moved = from_hook("claude", &input("new-2", "UserPromptSubmit"), Some(&window), Some(20), 102, |_| true).unwrap();
         assert_eq!((moved["state"].as_str(), moved["conversation"].as_str(), moved["pid"].as_u64()), (Some("working"), Some("new-2"), Some(20)));
         assert_eq!(moved["transcript"].as_str(), Some(path("new-2").as_str()));

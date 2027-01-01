@@ -89,6 +89,8 @@ fn read_frame(r: &mut impl Read) -> io::Result<(u32, u8, Vec<u8>)> {
 enum Sink {
     /// A terminal attached to a session (the session server connection).
     Session(Stream),
+    /// A terminal whose attach isn't done: what the app sent it meanwhile.
+    Attaching(Vec<(u8, Vec<u8>)>),
     /// The desktop: a `screen` program (its stdin takes input).
     Desktop(Program),
     /// Files going out (a tar stream; ACKs let more through).
@@ -111,6 +113,7 @@ impl Sink {
             Sink::Session(s) => {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
+            Sink::Attaching(_) => {}
             Sink::Desktop(p) | Sink::Clip(p) => p.close(),
             Sink::Pack(credit) => credit.close(),
 
@@ -288,6 +291,11 @@ pub fn serve_for(mut input: Box<dyn Read + Send>, output: Box<dyn Write + Send>,
                 let _ = send_json(&out, &reply);
                 continue;
             }
+            // The app sends a terminal's size (and keys) without waiting for
+            // its attach: they're held from here on.
+            if req["op"] == "attach" {
+                attached.lock().unwrap().insert(channel_of(&req), Sink::Attaching(Vec::new()));
+            }
             let (out, attached, peer) = (out.clone(), attached.clone(), peer.clone());
             // Requests run side by side; a slow one doesn't hold up the rest.
             thread::spawn(move || {
@@ -309,6 +317,10 @@ pub fn serve_for(mut input: Box<dyn Read + Send>, output: Box<dyn Write + Send>,
         }
         let written = match map.get_mut(&channel) {
             Some(Sink::Session(s)) if kind == proto::DATA || kind == proto::RESIZE => proto::write_frame(s, kind, &payload),
+            Some(Sink::Attaching(held)) if kind == proto::DATA || kind == proto::RESIZE => {
+                held.push((kind, std::mem::take(&mut payload)));
+                Ok(())
+            }
             Some(Sink::Desktop(p)) if kind == crate::desktop::INPUT => crate::gui::write(&mut p.input, kind, &payload),
             Some(Sink::Pack(credit)) if kind == crate::files::ACK => {
                 credit.ack(payload.get(..8).map(|b| u64::from_be_bytes(b.try_into().unwrap_or_default())).unwrap_or(0));
@@ -444,30 +456,29 @@ fn run_script(req: &Value) -> Value {
     json!({ "ok": true, "status": status, "stdout": text(stdout), "stderr": text(stderr), "timed_out": timed_out })
 }
 
+/// The channel a request is for (`CONTROL` when it names none).
+fn channel_of(req: &Value) -> u32 {
+    req["channel"].as_u64().unwrap_or(0) as u32
+}
+
 /// Connects a channel to a session, as `muxen-agent attach` does for a
 /// terminal (`watch_only` and `sizes` as the session server takes them).
 fn attach(req: &Value, out: &Out, attached: &Attached) -> Value {
-    let channel = req["channel"].as_u64().unwrap_or(0) as u32;
-    if channel == CONTROL {
-        return json!({ "ok": false, "error": "attach needs a channel" });
-    }
-    let mut stream = match sys::connect() {
-        Ok(s) => s,
-        Err(_) => return json!({ "ok": false, "error": "no sessions are running on this machine" }),
+    let channel = channel_of(req);
+    let connected = if channel == CONTROL { Err("attach needs a channel".to_string()) } else { connect_session(req) };
+    let mut map = attached.lock().unwrap();
+    let held = map.remove(&channel);
+    let (mut stream, mut reader, size) = match connected {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": e }),
     };
-    let request = json!({ "op": "attach", "name": req["name"], "cols": req["cols"], "rows": req["rows"], "watch_only": req["watch_only"], "sizes": req["sizes"] });
-    if let Err(e) = proto::write_line(&mut stream, &request) {
-        return json!({ "ok": false, "error": e.to_string() });
-    }
-    let size = match proto::read_line(&mut stream) {
-        Ok(v) if v["ok"].as_bool() == Some(true) => json!({ "cols": v["cols"], "rows": v["rows"] }),
-        Ok(v) => return json!({ "ok": false, "error": v["error"].as_str().unwrap_or("can't attach") }),
-        Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+    let Some(Sink::Attaching(held)) = held else {
+        // The app let go of it meanwhile.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return json!({ "ok": false, "error": "the terminal was closed" });
     };
-    let Ok(mut reader) = stream.try_clone() else { return json!({ "ok": false, "error": "can't attach" }) };
-    attached.lock().unwrap().insert(channel, Sink::Session(stream));
     // The session's output, and its end, to the app.
-    let (out, attached) = (out.clone(), attached.clone());
+    let (out, ending) = (out.clone(), attached.clone());
     thread::spawn(move || {
         loop {
             match proto::read_frame(&mut reader) {
@@ -482,11 +493,32 @@ fn attach(req: &Value, out: &Out, attached: &Attached) -> Value {
                 Err(_) => break,
             }
         }
-        if attached.lock().unwrap().remove(&channel).is_some() {
+        if ending.lock().unwrap().remove(&channel).is_some() {
             let _ = send(&out, channel, CLOSE, &[]);
         }
     });
+    // What came meanwhile, before anything newer (the map is locked).
+    for (kind, payload) in held {
+        if proto::write_frame(&mut stream, kind, &payload).is_err() {
+            break;
+        }
+    }
+    map.insert(channel, Sink::Session(stream));
     json!({ "ok": true, "cols": size["cols"], "rows": size["rows"] })
+}
+
+/// Attaches to a session at the session server: the connection, to write to
+/// and to read from, and the session's size.
+fn connect_session(req: &Value) -> Result<(Stream, Stream, Value), String> {
+    let mut stream = sys::connect().map_err(|_| "no sessions are running on this machine")?;
+    let request = json!({ "op": "attach", "name": req["name"], "cols": req["cols"], "rows": req["rows"], "watch_only": req["watch_only"], "sizes": req["sizes"] });
+    proto::write_line(&mut stream, &request).map_err(|e| e.to_string())?;
+    let reply = proto::read_line(&mut stream).map_err(|e| e.to_string())?;
+    if reply["ok"].as_bool() != Some(true) {
+        return Err(reply["error"].as_str().unwrap_or("can't attach").to_string());
+    }
+    let reader = stream.try_clone().map_err(|_| "can't attach")?;
+    Ok((stream, reader, json!({ "cols": reply["cols"], "rows": reply["rows"] })))
 }
 
 /// Starts streaming the desktop on a channel: `{"op": "desktop", "channel",
@@ -891,6 +923,70 @@ mod tests {
         drop(app);
         assert_eq!(server.join().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link, and a session server that answers an attach when it's told to:
+    /// the app's end, the server's end of the attach (its request read), and
+    /// the link's thread.
+    #[cfg(unix)]
+    fn attaching(server: &sys::Listener, channel: u32) -> (std::os::unix::net::UnixStream, Stream, thread::JoinHandle<i32>) {
+        let (mut app, agent) = std::os::unix::net::UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let agent_out = agent.try_clone().unwrap();
+        let link = thread::spawn(move || serve(Box::new(agent), Box::new(agent_out)));
+        assert_eq!(said(&mut app)["event"], "hello");
+        let attach = json!({ "id": 1, "op": "attach", "name": "s", "channel": channel, "cols": 40, "rows": 30 });
+        app.write_all(&frame(CONTROL, JSON, attach.to_string().as_bytes())).unwrap();
+        let mut session = server.accept().unwrap();
+        session.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(proto::read_line(&mut session).unwrap()["cols"], 40);
+        (app, session, link)
+    }
+
+    /// The next JSON the link says.
+    #[cfg(unix)]
+    fn said(app: &mut std::os::unix::net::UnixStream) -> Value {
+        let (channel, kind, payload) = read_frame(app).unwrap();
+        assert_eq!((channel, kind), (CONTROL, JSON));
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    /// The app says a terminal's real size as soon as it's drawn, which can
+    /// be before its attach is done. The session gets it all the same (and
+    /// what was typed), or it would stay at the size the app guessed. A
+    /// terminal closed before then lets go of the session.
+    #[cfg(unix)]
+    #[test]
+    fn what_comes_while_a_terminal_attaches_isnt_lost() {
+        let _turn = crate::sleep::test_lock();
+        let server = sys::Listener::bind().unwrap();
+        let ping = br#"{"id":2,"op":"ping"}"#;
+
+        let (mut app, mut session, link) = attaching(&server, 7);
+        app.write_all(&frame(7, proto::RESIZE, &[0, 160, 0, 40])).unwrap();
+        app.write_all(&frame(7, proto::DATA, b"hi")).unwrap();
+        // Its answer means the link has read what came before it.
+        app.write_all(&frame(CONTROL, JSON, ping)).unwrap();
+        assert_eq!(said(&mut app)["id"], 2);
+        proto::write_line(&mut session, &json!({ "ok": true, "cols": 40, "rows": 30 })).unwrap();
+        assert_eq!(said(&mut app)["ok"], true);
+        app.write_all(&frame(7, proto::DATA, b" there")).unwrap();
+        let got: Vec<_> = (0..3).map_while(|_| proto::read_frame(&mut session).ok()).collect();
+        assert_eq!(got, [(proto::RESIZE, vec![0, 160, 0, 40]), (proto::DATA, b"hi".to_vec()), (proto::DATA, b" there".to_vec())]);
+        drop((app, session));
+        link.join().unwrap();
+
+        let (mut app, mut session, link) = attaching(&server, 7);
+        app.write_all(&frame(7, CLOSE, &[])).unwrap();
+        app.write_all(&frame(CONTROL, JSON, ping)).unwrap();
+        assert_eq!(said(&mut app)["id"], 2);
+        proto::write_line(&mut session, &json!({ "ok": true, "cols": 40, "rows": 30 })).unwrap();
+        assert_eq!(said(&mut app)["ok"], false);
+        let gone = proto::read_frame(&mut session).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::UnexpectedEof, "the session is still attached");
+        drop((app, session));
+        link.join().unwrap();
+        sys::unlisten();
     }
 
     /// A direct link's stream takes the priority the app asks for; one that

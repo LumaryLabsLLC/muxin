@@ -8,9 +8,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use super::link::{self, Link};
 use super::Engine;
+use super::kept::Kept;
 use super::model::DisplayInfo;
 
 /// Desktop frames and input on a link channel.
@@ -259,7 +261,7 @@ impl Engine {
         }
         super::sessions::agent::ensure(&spec, probe.as_ref()).await?;
         let password = password_for(&spec.id);
-        let request = json!({ "op": "display_create", "width": width, "height": height, "label": name.unwrap_or(""), "password": password.as_deref().unwrap_or("") });
+        let request = json!({ "op": "display_create", "width": width, "height": height, "label": name.unwrap_or(""), "password": password.as_str() });
         let reply = super::sessions::agent::ctl_reply(&spec, &request).await?;
         if reply["ok"].as_bool() != Some(true) {
             return Err(refusal(&spec.id, &reply, "The machine couldn't add a monitor."));
@@ -334,9 +336,10 @@ impl Engine {
     }
 
     /// The user's password on a machine, for adding and removing its virtual
-    /// monitors (Linux asks sudo). Kept in memory while Muxin runs, nowhere else.
+    /// monitors (Linux asks sudo). Kept in memory while Muxin runs, nowhere else
+    /// (not in swap either, where the system allows it: see `kept`).
     pub fn remember_password(&self, machine_id: &str, password: String) {
-        passwords().lock().unwrap().insert(machine_id.to_string(), password);
+        passwords().lock().unwrap().insert(machine_id.to_string(), Kept::new(password));
     }
 
     /// Removes a virtual monitor Muxin added.
@@ -347,7 +350,7 @@ impl Engine {
         }
         super::sessions::agent::ensure(&spec, probe.as_ref()).await?;
         let password = password_for(&spec.id);
-        let request = json!({ "op": "display_remove", "display": display, "password": password.as_deref().unwrap_or("") });
+        let request = json!({ "op": "display_remove", "display": display, "password": password.as_str() });
         let reply = super::sessions::agent::ctl_reply(&spec, &request).await?;
         if reply["ok"].as_bool() != Some(true) {
             return Err(refusal(&spec.id, &reply, "The machine couldn't remove the monitor."));
@@ -358,13 +361,14 @@ impl Engine {
 }
 
 /// Passwords the user gave this session, by machine (see `remember_password`).
-fn passwords() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static PASSWORDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+fn passwords() -> &'static std::sync::Mutex<std::collections::HashMap<String, Kept>> {
+    static PASSWORDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Kept>>> = std::sync::OnceLock::new();
     PASSWORDS.get_or_init(Default::default)
 }
 
-pub(super) fn password_for(machine_id: &str) -> Option<String> {
-    passwords().lock().unwrap().get(machine_id).cloned()
+/// The password given for a machine, to send now (empty: none was).
+pub(super) fn password_for(machine_id: &str) -> Zeroizing<String> {
+    passwords().lock().unwrap().get(machine_id).map(Kept::copy).unwrap_or_default()
 }
 
 /// Why the machine said no; a password it didn't take is forgotten.
@@ -436,7 +440,7 @@ fn demo_displays(machine_id: &str) -> Vec<DisplayInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::AppWindowInfo;
+    use super::*;
 
     #[test]
     fn reads_window_lists_from_every_agent() {
@@ -446,5 +450,17 @@ mod tests {
         let windows: Vec<AppWindowInfo> = serde_json::from_str(list).unwrap();
         assert_eq!((windows[0].width, windows[1].height), (3412., 538.));
         assert_eq!(windows[1].display(), "window:262334");
+    }
+
+    #[test]
+    fn a_password_is_kept_until_the_machine_refuses_it() {
+        let id = "kept-password-test";
+        assert_eq!(password_for(id).as_str(), "");
+        passwords().lock().unwrap().insert(id.into(), Kept::new("made up".into()));
+        // Something else went wrong: it's still good.
+        assert!(matches!(refusal(id, &json!({ "ok": false, "error": "no free output" }), ""), AddDisplayError::Failed(_)));
+        assert_eq!(password_for(id).as_str(), "made up");
+        assert!(matches!(refusal(id, &json!({ "ok": false, "password": true }), ""), AddDisplayError::NeedsPassword(_)));
+        assert_eq!(password_for(id).as_str(), "");
     }
 }

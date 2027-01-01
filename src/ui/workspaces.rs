@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::format;
 use super::kit::{self, Button, ButtonStyle, card, icon, kv, section_title};
 use super::overview::{callout, page};

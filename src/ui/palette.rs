@@ -2,8 +2,9 @@
 //! command. One search box for both, like an editor's; both shortcuts can be
 //! changed in Settings › Keyboard.
 
-use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString, Subscription, Window, actions, div, prelude::*};
 
+use crate::ui::zoom::px;
 use super::format;
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, icon};
@@ -18,7 +19,13 @@ mod recipes;
 actions!(palette, [PaletteUp, PaletteDown]);
 
 const CONTEXT: &str = "Palette";
+/// Its search field, where its keys are bound: as deep as the app-wide
+/// shortcuts count, so that Ctrl+P and Ctrl+N (which are two of those on Linux
+/// and Windows) move through the list here. On the palette itself they'd lose.
+const FIELD: &str = "Palette > TextInput";
 const WIDTH: f32 = 640.;
+/// How far down the window it opens.
+const TOP: f32 = 72.;
 /// A row's inset from the panel, and its own padding: the search icon and the
 /// hints line up with the rows' icons.
 const ROW_INSET: f32 = 10.;
@@ -29,13 +36,13 @@ const INDENT: f32 = 28.;
 /// What's left for an item's words: the width less insets, glyph, gaps and the right-hand label.
 const TEXT_WIDTH: f32 = WIDTH - 2. * EDGE - 22. - 2. * 12. - 120.;
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("up", PaletteUp, Some(CONTEXT)),
-        KeyBinding::new("down", PaletteDown, Some(CONTEXT)),
-        KeyBinding::new("ctrl-p", PaletteUp, Some(CONTEXT)),
-        KeyBinding::new("ctrl-n", PaletteDown, Some(CONTEXT)),
-    ]);
+pub fn key_bindings() -> [KeyBinding; 4] {
+    [
+        KeyBinding::new("up", PaletteUp, Some(FIELD)),
+        KeyBinding::new("down", PaletteDown, Some(FIELD)),
+        KeyBinding::new("ctrl-p", PaletteUp, Some(FIELD)),
+        KeyBinding::new("ctrl-n", PaletteDown, Some(FIELD)),
+    ]
 }
 
 pub struct Palette {
@@ -54,6 +61,12 @@ pub struct Palette {
     _changes: Subscription,
 }
 
+impl Focusable for Palette {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Command {
     AddMachine,
@@ -66,6 +79,9 @@ enum Command {
     CheckMachines,
     SyncGitHub,
     ToggleSidebar,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     NextDesktop,
     PreviousDesktop,
     Back,
@@ -177,7 +193,7 @@ fn word_score(word: &str, text: &str) -> Option<i32> {
 
 impl Root {
     /// Opens the palette: commands (`commands`) or places. The same shortcut
-    /// again closes it.
+    /// again closes it (but Ctrl+P, on Linux and Windows, goes up its list).
     pub(super) fn open_palette(&mut self, commands: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() {
             return;
@@ -207,7 +223,7 @@ impl Root {
             InputEvent::Submit => this.run_palette_item(None, window, cx),
             InputEvent::Cancel => this.close_palette(window, cx),
         });
-        window.focus(&input.focus_handle(cx));
+        self.lend_focus(&input.focus_handle(cx), window, cx);
         self.context_menu = None;
         let query = input.read(cx).text().to_string();
         self.palette = Some(Palette {
@@ -233,13 +249,18 @@ impl Root {
 
     /// Closes it; a theme being previewed goes back to the one before.
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.palette.take() {
-            if let Some((before, _)) = p.themes {
-                theme::preview_appearance(window, cx, before);
-            }
-            window.focus(&self.focus);
-            cx.notify();
+        self.close_palette_and(window, cx, |_, _, _| {});
+    }
+
+    /// Closes it and runs what was picked in it. The keyboard goes back to what
+    /// had it before, unless that moved it or went to another page.
+    fn close_palette_and(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>)) {
+        let Some(p) = self.palette.take() else { return };
+        if let Some((before, _)) = p.themes {
+            theme::preview_appearance(window, cx, before);
         }
+        self.after_closing(window, cx, run);
+        cx.notify();
     }
 
     /// The selected row: the one picked for this text, else the best match.
@@ -318,49 +339,51 @@ impl Root {
             }
             _ => {}
         }
-        self.close_palette(window, cx);
-        match run {
-            Run::Go(route) => self.navigate(route, window, cx),
-            Run::Screen(machine, display) => self.show_display(machine, display, window, cx),
-            Run::Connect(machine) => self.set_machine_connected(&machine, true, cx),
-            Run::Snippet(command) => self.palette_snippet(&command, window, cx),
+        self.close_palette_and(window, cx, |this, window, cx| match run {
+            Run::Go(route) => this.navigate(route, window, cx),
+            Run::Screen(machine, display) => this.show_display(machine, display, window, cx),
+            Run::Connect(machine) => this.set_machine_connected(&machine, true, cx),
+            Run::Snippet(command) => this.palette_snippet(&command, window, cx),
             Run::Do(c) => match c {
-                Command::AddMachine => self.show_add_machine(window, cx),
-                Command::NewCloudMachine => self.show_cloud_dialog(window, cx),
-                Command::NewVm => self.show_vm_dialog(None, window, cx),
-                Command::NewSchedule => self.show_schedule_dialog(None, window, cx),
-                Command::NewSession => self.show_new_session(None, window, cx),
+                Command::AddMachine => this.show_add_machine(window, cx),
+                Command::NewCloudMachine => this.show_cloud_dialog(window, cx),
+                Command::NewVm => this.show_vm_dialog(None, window, cx),
+                Command::NewSchedule => this.show_schedule_dialog(None, window, cx),
+                Command::NewSession => this.show_new_session(None, window, cx),
                 Command::JoinShare => {
-                    self.show_join(None, window, cx);
+                    this.show_join(None, window, cx);
                 }
-                Command::Share => match self.route.clone() {
-                    Route::Session(id) => self.show_share(&id, window, cx),
-                    Route::Machine(id) => self.show_share(&format!("machine:{id}"), window, cx),
+                Command::Share => match this.route.clone() {
+                    Route::Session(id) => this.show_share(&id, window, cx),
+                    Route::Machine(id) => this.show_share(&format!("machine:{id}"), window, cx),
                     _ => {}
                 },
-                Command::NewWorkspace => self.show_new_workspace(None, window, cx),
-                Command::CopyFiles => self.show_copy_files(None, None, window, cx),
-                Command::NewSnippet => self.show_snippet_dialog(None, None, window, cx),
-                Command::CheckMachines => self.engine.trigger_check(None),
-                Command::SyncGitHub => self.engine.trigger_sync(),
-                Command::ToggleSidebar => self.toggle_sidebar(cx),
+                Command::NewWorkspace => this.show_new_workspace(None, window, cx),
+                Command::CopyFiles => this.show_copy_files(None, None, window, cx),
+                Command::NewSnippet => this.show_snippet_dialog(None, None, window, cx),
+                Command::CheckMachines => this.engine.trigger_check(None),
+                Command::SyncGitHub => this.engine.trigger_sync(),
+                Command::ToggleSidebar => this.toggle_sidebar(cx),
+                Command::ZoomIn => super::theme::step_zoom(cx, true),
+                Command::ZoomOut => super::theme::step_zoom(cx, false),
+                Command::ZoomReset => super::theme::set_zoom(cx, super::zoom::DEFAULT),
                 Command::NextDesktop => window.dispatch_action(Box::new(super::root::NextDesktop), cx),
                 Command::PreviousDesktop => window.dispatch_action(Box::new(super::root::PreviousDesktop), cx),
                 Command::Back => window.dispatch_action(Box::new(super::root::GoBack), cx),
                 Command::Forward => window.dispatch_action(Box::new(super::root::GoForward), cx),
-                Command::Settings(tab) => self.open_settings_tab(tab, window, cx),
+                Command::Settings(tab) => this.open_settings_tab(tab, window, cx),
                 Command::Theme(mode) => theme::update_appearance(window, cx, |a, _| a.mode = mode),
                 Command::ChooseTheme => {}
                 Command::Rename => {
-                    if let Some((target, _)) = self.rename_target() {
-                        self.show_rename(target, window, cx)
+                    if let Some((target, _)) = this.rename_target() {
+                        this.show_rename(target, window, cx)
                     }
                 }
             },
             Run::Theme(_) => {}
             #[cfg(feature = "recipes")]
             Run::Recipe(_) => {}
-        }
+        });
     }
 
     /// What the palette lists for its query, best first.
@@ -541,6 +564,9 @@ impl Root {
             item("Refresh all machines", "refresh-cw", Some("check"), Run::Do(Command::CheckMachines)),
             item("Sync GitHub", "refresh-cw", Some("sync"), Run::Do(Command::SyncGitHub)),
             item("Hide or show the sidebar", "panel-left", Some("sidebar"), Run::Do(Command::ToggleSidebar)),
+            item("Make the interface bigger (zoom in)", "plus", Some("zoom-in"), Run::Do(Command::ZoomIn)),
+            item("Make the interface smaller (zoom out)", "minus", Some("zoom-out"), Run::Do(Command::ZoomOut)),
+            item("Interface at its usual size (reset zoom)", "rotate-ccw", Some("zoom-reset"), Run::Do(Command::ZoomReset)),
             item("Next desktop", "monitor", Some("next-desktop"), Run::Do(Command::NextDesktop)),
             item("Previous desktop", "monitor", Some("previous-desktop"), Run::Do(Command::PreviousDesktop)),
             item("Back", "arrow-left", Some("back"), Run::Do(Command::Back)),
@@ -621,7 +647,7 @@ impl Root {
         window.focus(&self.run_input.read(cx).focus_handle(cx));
     }
 
-    pub(super) fn render_palette(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_palette(&self, theme: &Theme, window_height: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
         let items = self.palette_items(cx);
         let picking = p.themes.is_some();
@@ -687,6 +713,9 @@ impl Root {
             })
             .collect();
         let empty = rows.is_empty();
+        // No lower than the window's end: its search box, its line of keys and
+        // a margin fit too (the row picked with ↓ is always in view then).
+        let list_height = (window_height - TOP - 50. - 32. - 16.).clamp(100., 420.);
         // The search box's icon, the keys, and what an empty list says.
         let (glyph, hint, nothing) = if picking {
             ("palette", "↑↓ try   ↵ keep   esc put back", "No theme like that.")
@@ -728,7 +757,7 @@ impl Root {
             .child(
                 div()
                     .id("palette-items")
-                    .max_h(px(420.))
+                    .max_h(px(list_height))
                     .overflow_y_scroll()
                     .track_scroll(&p.scroll)
                     .py(px(8.))
@@ -757,7 +786,7 @@ impl Root {
                 .justify_center()
                 // At the top, as tall as what it lists.
                 .items_start()
-                .pt(px(72.))
+                .pt(px(TOP))
                 .occlude()
                 .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                 .child(panel)

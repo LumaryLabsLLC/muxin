@@ -1,0 +1,16 @@
+# Stands in for crates.io's xim-ctext 0.3.0 (see `[patch.crates-io]` in the
+# app's Cargo.toml), so its name, version and `std` feature have to fit that.
+[package]
+name = "xim-ctext"
+version = "0.3.1"
+edition = "2024"
+description = "Reads the text X11 input methods send (compound text), for GPUI"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+encoding_rs = "0.8"
+
+[features]
+default = ["std"]
+std = []

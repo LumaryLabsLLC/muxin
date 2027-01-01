@@ -4414,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "muxin"
-version = "0.20.7"
+version = "0.21.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4466,6 +4466,7 @@ dependencies = [
  "winresource",
  "x11rb",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -9624,9 +9625,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xim-ctext"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ac61a7062c40f3c37b6e82eeeef835d5cc7824b632a72784a89b3963c33284c"
+version = "0.3.1"
 dependencies = [
  "encoding_rs",
 ]

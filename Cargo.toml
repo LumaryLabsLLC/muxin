@@ -1,6 +1,6 @@
 [package]
 name = "muxin"
-version = "0.20.7"
+version = "0.21.0"
 edition = "2024"
 description = "All your machines, one app. For you and your AI agents."
 license = "Apache-2.0"
@@ -48,6 +48,8 @@ async-trait = "0.1"
 bytes = "1"
 # Pairing an iPad (src/share/pair.rs): the link as a QR code, in the terminal and the app.
 qrcode = { version = "0.14", default-features = false }
+# Already in the tree (through rustls): overwriting a password that's let go (src/fleet/kept.rs).
+zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already part of GPUI's dependency tree; used to set the Dock icon when running
@@ -107,16 +109,25 @@ russh-sftp = "=3.0.1"
 winresource = "0.1"
 
 # Starting without a console window (see main.rs `without_console_window`);
-# telling a password manager's copies on the clipboard (ui/mod.rs).
+# telling a password manager's copies on the clipboard (ui/mod.rs); keeping a
+# password out of the pagefile (src/fleet/kept.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials", "Win32_Graphics_Dwm", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials", "Win32_Graphics_Dwm", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry"] }
 # Already in GPUI's tree: system notifications (src/ui/notify.rs).
 windows = { version = "0.61", features = ["UI_Notifications", "Data_Xml_Dom", "Foundation", "Win32_System_WinRT"], optional = true }
 # The window's handle, to color its title bar like the theme.
 raw-window-handle = { version = "0.6", optional = true }
 
 [workspace]
-members = [".", "agent", "share-server"]
+members = [".", "agent", "share-server", "xim-ctext"]
+
+# What X11 input methods (ibus) type: the published xim-ctext 0.3.0 can't read
+# most letters outside ASCII, and GPUI 0.2.2 then closes the app. Ours reads them
+# all and never fails. GPUI 0.3.0 has the same reader under the name
+# `zed-xim-ctext`, better but still wrong for Japanese and Traditional Chinese:
+# patch that one when moving to it.
+[patch.crates-io]
+xim-ctext = { path = "xim-ctext" }
 
 [features]
 default = ["gui", "recipes"]

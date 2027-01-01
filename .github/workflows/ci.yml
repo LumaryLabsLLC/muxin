@@ -67,3 +67,5 @@ jobs:
       # Without recipes, which are on by default.
       - run: cargo check --locked --no-default-features --features gui
       - run: cargo test -p muxen-agent --locked
+      # A remembered password is locked in memory by Windows's own calls (src/fleet/kept.rs).
+      - run: 'cargo test --locked --no-default-features -- fleet::kept:: a_password_is_kept_until'

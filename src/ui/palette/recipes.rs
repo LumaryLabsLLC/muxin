@@ -166,13 +166,12 @@ impl Root {
             RecipeRun::Pick(pick) => return self.pick_recipe_machine(pick, cx),
             run => run,
         };
-        self.close_palette(window, cx);
-        match run {
-            RecipeRun::Apply(recipe, machine) => self.apply_saved_recipe(&machine, &recipe, cx),
-            RecipeRun::Update(machine, ids) => self.apply_components(&machine, ids, true, cx),
-            RecipeRun::Components(machine) => self.show_components(&machine, window, cx),
+        self.close_palette_and(window, cx, |this, window, cx| match run {
+            RecipeRun::Apply(recipe, machine) => this.apply_saved_recipe(&machine, &recipe, cx),
+            RecipeRun::Update(machine, ids) => this.apply_components(&machine, ids, true, cx),
+            RecipeRun::Components(machine) => this.show_components(&machine, window, cx),
             RecipeRun::Pick(_) => {}
-        }
+        });
     }
 
     /// The palette lists machines for `pick`, as Theme: Choose… lists themes.

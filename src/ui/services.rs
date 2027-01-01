@@ -11,8 +11,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list};
+use gpui::{AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, uniform_list};
 
+use crate::ui::zoom::{points, px};
 use super::input::{InputEvent, TextInput};
 use super::kit::{self, Button, ButtonStyle, icon, spinner};
 use super::theme::{ActiveTheme, Theme};
@@ -1174,7 +1175,7 @@ impl ServicesView {
         let width = self.width.clone();
         let measure = gpui::canvas(
             move |b, window, _| {
-                let w = f32::from(b.size.width);
+                let w = points(b.size.width);
                 if (width.get() - w).abs() > 0.5 {
                     width.set(w);
                     window.request_animation_frame();

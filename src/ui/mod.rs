@@ -51,6 +51,7 @@ mod usage;
 mod vm_dialog;
 mod themes;
 mod workspaces;
+mod zoom;
 mod root;
 
 use std::sync::Arc;
@@ -121,12 +122,7 @@ fn run_app(engine: Arc<Engine>, initial_view: Option<String>) {
         let wants_notifications = appearance.notifications;
         cx.set_global(appearance.resolve(cx.window_appearance()));
         cx.set_global(appearance);
-        input::bind_keys(cx);
-        box_dialog::bind_keys(cx);
-        terminal::bind_keys(cx);
-        desktop::bind_keys(cx);
-        root::bind_keys(cx);
-        desktop::bind_taken_keys(cx);
+        shortcuts::bind_all(cx);
         cx.on_action(|_: &Quit, cx| quit(cx));
         // Quitting ends this app's shares: guests hear so if there's time.
         // (Running again, on Linux, after the window closed: see SHUTTING_DOWN.)

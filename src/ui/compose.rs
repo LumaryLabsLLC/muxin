@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, FontWeight, Hsla, PathBuilder, SharedString, Window, canvas, div, hsla, point, prelude::*, px};
+use gpui::{AnyElement, App, FontWeight, Hsla, PathBuilder, SharedString, Window, canvas, div, hsla, point, prelude::*};
 
+use crate::ui::zoom::{points, px};
 use super::kit::{self, Button, icon};
 use super::services::{cpu, memory};
 use super::theme::Theme;
@@ -592,7 +593,7 @@ fn service_box(n: usize, s: &ComposeService, spot: Spot, inline: bool, usage: &U
 pub fn measure(width: Rc<Cell<f32>>) -> impl IntoElement {
     canvas(
         move |b, window, _| {
-            let w = f32::from(b.size.width);
+            let w = points(b.size.width);
             if (width.get() - w).abs() > 0.5 {
                 width.set(w);
                 window.request_animation_frame();
